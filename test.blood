@@ -1,0 +1,253 @@
+/// blood_test — runtime assertions and test reporting for Blood
+/// (pre-alpha 0.0.21), zero dependencies.
+///
+/// Honest positioning: Blood already has a built-in test system —
+/// inline `test "..." { assert ... }` blocks run by `blood test`,
+/// plus `std.test` helpers (`assert_eq`, `assert_eq_str`, `expect`)
+/// for use inside those blocks. This package is NOT a replacement
+/// for that. It is the runtime complement: when checks must happen
+/// inside a running program (a self-check mode, a data-driven suite
+/// built from a file, an example/demo that verifies itself, a
+/// health-check endpoint), assertions here return structured
+/// `CaseResult` values instead of trapping, a `Suite` collects them,
+/// and `report()` renders a plain-text summary the caller can print,
+/// log, or diff. Nothing here needs a capability (`needs`), a clock,
+/// or I/O: the elapsed-time line in the report is an explicit
+/// placeholder, because measuring time would require a clock
+/// capability this library deliberately does not demand.
+namespace blood_kit.test
+
+// ------------------------------------------------------------ CaseResult
+
+/// Outcome of one runtime check. `message` explains the outcome
+/// (for example `"expected 3, got 2"`); it is shown in reports for
+/// failures and kept available for passes too.
+pub struct CaseResult {
+    pub name: str
+    pub passed: bool
+    pub message: str
+}
+
+/// Build a result directly, for checks the `expect_*` helpers do not
+/// cover.
+pub fn CaseResult.new(name: str, passed: bool, message: str) -> CaseResult {
+    CaseResult { name: name.clone(), passed, message: message.clone() }
+}
+
+/// A passing result with a message.
+pub fn passed_case(name: str, message: str) -> CaseResult {
+    CaseResult.new(name, true, message)
+}
+
+/// A failing result with a message.
+pub fn failed_case(name: str, message: str) -> CaseResult {
+    CaseResult.new(name, false, message)
+}
+
+// ------------------------------------------------------------- assertions
+// Each returns a CaseResult; none of them trap, print, or need a
+// capability. `name` is the case label shown in reports.
+
+/// Pass when `actual == expected` (i64).
+pub fn expect_eq_i64(name: str, actual: i64, expected: i64) -> CaseResult {
+    CaseResult.new(name, actual == expected,
+        "expected ${expected}, got ${actual}")
+}
+
+/// Pass when `actual == expected` (str, exact byte equality).
+pub fn expect_eq_str(name: str, actual: str, expected: str) -> CaseResult {
+    CaseResult.new(name, actual == expected,
+        "expected \"${expected}\", got \"${actual}\"")
+}
+
+/// Pass when `cond` is true. `message` describes what was expected;
+/// it is used verbatim for both outcomes.
+pub fn expect_true(name: str, cond: bool, message: str) -> CaseResult {
+    CaseResult.new(name, cond, message)
+}
+
+/// Pass when `cond` is false. Mirror of `expect_true`.
+pub fn expect_false(name: str, cond: bool, message: str) -> CaseResult {
+    CaseResult.new(name, !cond, message)
+}
+
+priv fn abs_f(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+/// Pass when `|actual - expected| <= epsilon`. A negative epsilon
+/// never passes (it is a caller bug, reported as such in the
+/// message); NaN on either side never passes, because every NaN
+/// comparison is false.
+pub fn expect_approx(name: str, actual: f64, expected: f64, epsilon: f64)
+    -> CaseResult
+{
+    if epsilon < 0.0 {
+        return CaseResult.new(name, false,
+            "negative epsilon ${epsilon} (expected ${expected}, got ${actual})")
+    }
+    CaseResult.new(name, abs_f(actual - expected) <= epsilon,
+        "expected ${expected} +/- ${epsilon}, got ${actual}")
+}
+
+// ---------------------------------------------------------------- Summary
+
+/// Tallies for a suite run. `total == passed + failed` always.
+@derive(Copy)
+pub struct Summary {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+}
+
+/// True when nothing failed. An empty suite counts as passing
+/// (`total == 0`); check `total` separately if empty must fail.
+pub fn Summary.all_passed(summary: Summary) -> bool { summary.failed == 0 }
+
+// ------------------------------------------------------------------ Suite
+
+/// An ordered collection of case results under one name. Cases keep
+/// insertion order in reports. Build with `Suite.new`, feed results
+/// with `add_case` (or `add` for a bare name/outcome), then read
+/// `run()` for tallies and `report()` for text. A suite can be
+/// extended after running; `run`/`report` simply re-tally.
+pub struct Suite {
+    priv name: str
+    priv cases: Vec<CaseResult>
+}
+
+pub fn Suite.new(name: str) -> Suite {
+    let cases: Vec<CaseResult> = []
+    Suite { name: name.clone(), cases }
+}
+
+/// Append a finished result, e.g. from an `expect_*` helper.
+pub fn Suite.add_case(mut suite: Suite, move result: CaseResult) {
+    suite.cases.push(move result)
+}
+
+/// Append a bare outcome without building a `CaseResult` first.
+pub fn Suite.add(mut suite: Suite, name: str, passed: bool, message: str) {
+    suite.add_case(CaseResult.new(name, passed, message))
+}
+
+/// Number of cases added so far.
+pub fn Suite.len(suite: Suite) -> u64 { suite.cases.len() }
+
+/// Tally the current cases. Pure: no I/O, no clock, repeatable.
+pub fn Suite.run(suite: Suite) -> Summary {
+    let passed: u64 = 0
+    let i: u64 = 0
+    while i < suite.cases.len() {
+        if suite.cases[i].passed { passed += 1 }
+        i += 1
+    }
+    Summary {
+        total: suite.cases.len(),
+        passed,
+        failed: suite.cases.len() - passed,
+    }
+}
+
+/// Plain-text report, one line per case in insertion order:
+///
+/// ```text
+/// suite: demo
+/// PASS adds up
+/// FAIL bounds: expected 3, got 2
+/// 2 cases: 1 passed, 1 failed
+/// elapsed: n/a (no clock capability used)
+/// ```
+///
+/// Passing lines omit the message; failing lines append it after
+/// `": "`. The elapsed line is a placeholder by design (see the
+/// package doc): this library takes no clock capability, so it
+/// reports `n/a` instead of inventing a duration.
+pub fn Suite.report(suite: Suite) -> str {
+    let out = "suite: ${suite.name}\n"
+    let i: u64 = 0
+    while i < suite.cases.len() {
+        let c = suite.cases[i]
+        if c.passed {
+            out.push("PASS ${c.name}\n")
+        } else {
+            out.push("FAIL ${c.name}: ${c.message}\n")
+        }
+        i += 1
+    }
+    let s = suite.run()
+    out.push("${s.total} cases: ${s.passed} passed, ${s.failed} failed\n")
+    out.push("elapsed: n/a (no clock capability used)\n")
+    out
+}
+
+// ----------------------------------------------------------------- tests
+
+test "expect_eq_i64 and expect_eq_str" {
+    let ok = expect_eq_i64("adds up", 1 + 2, 3)
+    assert ok.passed && ok.name == "adds up"
+    assert ok.message == "expected 3, got 3"
+    let bad = expect_eq_i64("bounds", 2, 3)
+    assert !bad.passed && bad.message == "expected 3, got 2"
+    assert expect_eq_i64("negative", -5, -5).passed
+    let s_ok = expect_eq_str("greeting", "hi", "hi")
+    assert s_ok.passed && s_ok.message == "expected \"hi\", got \"hi\""
+    let s_bad = expect_eq_str("greeting", "hi", "hello")
+    assert !s_bad.passed && s_bad.message == "expected \"hello\", got \"hi\""
+    assert expect_eq_str("empty", "", "").passed
+    assert !expect_eq_str("case", "Hi", "hi").passed
+}
+
+test "expect_true and expect_false" {
+    assert expect_true("ready", true, "expected ready").passed
+    let bad = expect_true("ready", false, "expected ready")
+    assert !bad.passed && bad.message == "expected ready"
+    assert expect_false("closed", false, "expected closed").passed
+    assert !expect_false("closed", true, "expected closed").passed
+}
+
+test "expect_approx boundaries" {
+    assert expect_approx("pi", 3.14159, 3.14159265, 0.0001).passed
+    assert expect_approx("exact", 2.5, 2.5, 0.0).passed
+    assert expect_approx("edge", 2.5, 2.0, 0.5).passed
+    assert !expect_approx("far", 2.6, 2.0, 0.5).passed
+    let neg = expect_approx("bad eps", 2.0, 2.0, -0.1)
+    assert !neg.passed
+    assert neg.message.contains("negative epsilon")
+}
+
+test "suite run tallies" {
+    let suite = Suite.new("demo")
+    assert suite.len() == 0
+    let empty = suite.run()
+    assert empty.total == 0 && empty.passed == 0 && empty.failed == 0
+    assert empty.all_passed()
+    suite.add_case(expect_eq_i64("a", 1, 1))
+    suite.add_case(expect_eq_str("b", "x", "y"))
+    suite.add("c", true, "manual pass")
+    suite.add_case(passed_case("d", "fine"))
+    suite.add_case(failed_case("e", "broken"))
+    assert suite.len() == 5
+    let s = suite.run()
+    assert s.total == 5 && s.passed == 3 && s.failed == 2
+    assert !s.all_passed()
+    // Extending after a run re-tallies from scratch.
+    suite.add_case(expect_true("f", true, "ok"))
+    let s2 = suite.run()
+    assert s2.total == 6 && s2.passed == 4 && s2.failed == 2
+}
+
+test "suite report text" {
+    let suite = Suite.new("demo")
+    suite.add_case(expect_eq_i64("adds up", 3, 3))
+    suite.add_case(expect_eq_i64("bounds", 2, 3))
+    let expected = "suite: demo\nPASS adds up\nFAIL bounds: expected 3, got 2\n2 cases: 1 passed, 1 failed\nelapsed: n/a (no clock capability used)\n"
+    assert suite.report() == expected
+}
+
+test "empty and all-pass reports" {
+    let empty = Suite.new("nothing")
+    assert empty.report() == "suite: nothing\n0 cases: 0 passed, 0 failed\nelapsed: n/a (no clock capability used)\n"
+    let suite = Suite.new("green")
+    suite.add_case(expect_true("only", true, "ok"))
+    assert suite.report().contains("1 cases: 1 passed, 0 failed")
+    assert suite.run().all_passed()
+}

@@ -1,0 +1,413 @@
+/// blood_string — everyday string utilities for Blood (pre-alpha 0.0.21),
+/// zero dependencies.
+///
+/// Honest positioning: Blood's std already ships a solid `str` /
+/// `std.text` base — `len` (bytes), `byte`, `starts_with` / `ends_with` /
+/// `contains`, `find` / `find_from`, `trim`, `split`, `lines`, `replace`,
+/// `chars`, plus `std.text.join`, `std.text.repeat`, `std.text.count`
+/// and a capped `std.text.damerau_levenshtein`. This package does not
+/// reimplement those; `join` / `repeat` / `count_occurrences` below are
+/// thin, documented wrappers so callers have one namespace to import.
+/// What it adds is the layer std does not have: padding, truncation
+/// with an ellipsis, identifier case conversion, blank checks,
+/// non-blank line splitting, ASCII slugify, and a classic uncapped
+/// Levenshtein distance.
+///
+/// Width convention: every width/length parameter in this package
+/// counts Unicode scalar values (`char_count`), never bytes and never
+/// terminal display columns. So `"中文"` has width 2 here even though
+/// it is 6 UTF-8 bytes and usually renders 4 columns wide, and
+/// `"héllo"` has width 5 (6 bytes). Case mapping and slugify are
+/// ASCII-only; non-ASCII characters are documented per function.
+namespace blood_kit.string
+
+// ------------------------------------------------------------ primitives
+
+/// Number of Unicode scalar values in `s`. Contrast `s.len()`, which
+/// counts UTF-8 bytes: `char_count("héllo中文") == 7` while
+/// `"héllo中文".len() == 12` (verified on Blood 0.0.21).
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+priv fn codepoints(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.chars() { out.push(c.to_u64()) }
+    out
+}
+
+priv fn push_codepoint(mut out: str, cp: u64) {
+    out.push(std.text.from_scalar(cp.to_u32()))
+}
+
+/// First `n` scalar values of `s` (all of `s` when it is shorter).
+/// Never splits a multi-byte character.
+priv fn take_chars(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= n { return out }
+        std.text.push_scalar(mut out, c)
+        i += 1
+    }
+    out
+}
+
+priv fn is_ascii_upper(cp: u64) -> bool { cp >= 65 && cp <= 90 }
+priv fn is_ascii_lower(cp: u64) -> bool { cp >= 97 && cp <= 122 }
+priv fn is_ascii_digit(cp: u64) -> bool { cp >= 48 && cp <= 57 }
+priv fn is_ascii_alnum(cp: u64) -> bool {
+    is_ascii_upper(cp) || is_ascii_lower(cp) || is_ascii_digit(cp)
+}
+priv fn ascii_lower(cp: u64) -> u64 { if is_ascii_upper(cp) { cp + 32 } else { cp } }
+priv fn ascii_upper(cp: u64) -> u64 { if is_ascii_lower(cp) { cp - 32 } else { cp } }
+
+// ------------------------------------------------------- std wrappers
+// These three delegate to std on purpose; they exist so a caller can
+// stay inside one namespace. Semantics are std's, verified on 0.0.21.
+
+/// Join `parts` with `sep` between them. Wrapper over
+/// `std.text.join`: empty list gives `""`, a single part gives itself.
+pub fn join(parts: Vec<str>, sep: str) -> str { std.text.join(parts, sep) }
+
+/// `s` repeated `n` times (`repeat("ab", 3) == "ababab"`,
+/// `repeat(s, 0) == ""`). Wrapper over `std.text.repeat`.
+pub fn repeat(s: str, n: u64) -> str { std.text.repeat(s, n) }
+
+/// Non-overlapping occurrences of `needle` in `s`, left to right:
+/// `count_occurrences("aaa", "aa") == 1`, and an empty needle counts
+/// as 0. Wrapper over `std.text.count`.
+pub fn count_occurrences(s: str, needle: str) -> u64 {
+    std.text.count(s, needle)
+}
+
+// ------------------------------------------------------------- padding
+
+/// Exactly `need` scalar values made by cycling `pad`'s characters.
+/// `pad` must be non-empty (callers check).
+priv fn fill(pad: str, need: u64) -> str {
+    let cps = codepoints(pad)
+    let out = ""
+    let i: u64 = 0
+    while i < need {
+        push_codepoint(mut out, cps[i % cps.len()])
+        i += 1
+    }
+    out
+}
+
+/// Pad on the left with `pad` (cycled, then cut to fit) until the
+/// result is `width` scalar values wide. Already-wide input and an
+/// empty `pad` return `s` unchanged.
+/// `pad_left("42", 5, "0") == "00042"`,
+/// `pad_left("x", 5, "ab") == "ababx"`.
+pub fn pad_left(s: str, width: u64, pad: str) -> str {
+    let have = char_count(s)
+    if have >= width || pad.is_empty() { return s.clone() }
+    "${fill(pad, width - have)}${s}"
+}
+
+/// Pad on the right; mirror of `pad_left`.
+/// `pad_right("x", 5, "ab") == "xabab"`.
+pub fn pad_right(s: str, width: u64, pad: str) -> str {
+    let have = char_count(s)
+    if have >= width || pad.is_empty() { return s.clone() }
+    "${s}${fill(pad, width - have)}"
+}
+
+// ----------------------------------------------------------- truncate
+
+/// Shorten `s` to at most `max_chars` scalar values, marking the cut
+/// with `"..."` inside the budget: `truncate("hello world", 8)` is
+/// `"hello..."` (8 wide). Input that fits is returned unchanged.
+/// Budgets of 3 or less cannot hold text plus an ellipsis, so they
+/// return that many dots (`truncate("hello", 2) == ".."`,
+/// `truncate("hello", 0) == ""`). Multi-byte characters are never
+/// split: `truncate("中文中文中", 4) == "中..."`.
+pub fn truncate(s: str, max_chars: u64) -> str {
+    if char_count(s) <= max_chars { return s.clone() }
+    if max_chars <= 3 { return take_chars("...", max_chars) }
+    "${take_chars(s, max_chars - 3)}..."
+}
+
+// ------------------------------------------------------- case conversion
+// Word splitting: spaces, `_` and `-` are separators; a lower-case
+// letter or digit followed by an upper-case letter starts a new word
+// (`"fooBar"` -> foo|Bar); an acronym run ends before its last capital
+// when a lower-case letter follows (`"HTTPServer"` -> HTTP|Server).
+// Digits stay attached to their word. Case mapping is ASCII-only:
+// non-ASCII characters are kept as word characters, unchanged.
+
+priv fn split_words(s: str) -> Vec<str> {
+    let cps = codepoints(s)
+    let words: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i < cps.len() {
+        let cp = cps[i]
+        if cp == 32 || cp == 95 || cp == 45 {
+            if !cur.is_empty() { words.push(cur); cur = "" }
+        } else {
+            let boundary = !cur.is_empty() && is_ascii_upper(cp) && (
+                is_ascii_lower(cps[i - 1]) || is_ascii_digit(cps[i - 1]) ||
+                (is_ascii_upper(cps[i - 1]) && i + 1 < cps.len() &&
+                    is_ascii_lower(cps[i + 1]))
+            )
+            if boundary { words.push(cur); cur = "" }
+            push_codepoint(mut cur, ascii_lower(cp))
+        }
+        i += 1
+    }
+    if !cur.is_empty() { words.push(cur) }
+    words
+}
+
+priv fn capitalize(word: str) -> str {
+    let cps = codepoints(word)
+    if cps.is_empty() { return word.clone() }
+    let out = ""
+    push_codepoint(mut out, ascii_upper(cps[0]))
+    let i: u64 = 1
+    while i < cps.len() {
+        push_codepoint(mut out, cps[i])
+        i += 1
+    }
+    out
+}
+
+/// `"HTTPServerError"` -> `"http_server_error"`,
+/// `"foo-bar baz"` -> `"foo_bar_baz"`. Empty/separator-only input
+/// gives `""`.
+pub fn snake_case(s: str) -> str { join(split_words(s), "_") }
+
+/// `"HTTPServerError"` -> `"http-server-error"`.
+pub fn kebab_case(s: str) -> str { join(split_words(s), "-") }
+
+/// `"http_server_error"` -> `"httpServerError"`. The first word stays
+/// lower-case; later words are capitalized (ASCII first letter only).
+pub fn camel_case(s: str) -> str {
+    let words = split_words(s)
+    let out = ""
+    let i: u64 = 0
+    while i < words.len() {
+        if i == 0 { out.push(words[i]) } else { out.push(capitalize(words[i])) }
+        i += 1
+    }
+    out
+}
+
+/// `"http_server_error"` -> `"HttpServerError"`.
+pub fn pascal_case(s: str) -> str {
+    let words = split_words(s)
+    let out = ""
+    let i: u64 = 0
+    while i < words.len() {
+        out.push(capitalize(words[i]))
+        i += 1
+    }
+    out
+}
+
+// -------------------------------------------------------------- checks
+
+/// True when `s` is empty or all whitespace (per `str.trim`).
+pub fn is_blank(s: str) -> bool { s.trim().is_empty() }
+
+/// Lines of `s` that are not blank, in order. Blank means empty or
+/// whitespace-only; kept lines are returned untrimmed (std `lines`
+/// already strips the `\r` of `\r\n`). `split_lines("")` is empty.
+pub fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = s.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if !is_blank(lines[i]) { out.push(lines[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+// -------------------------------------------------------------- slugify
+
+/// URL slug, ASCII only: letters are lower-cased, digits kept, and
+/// every run of other characters collapses to one `-`, with no
+/// leading/trailing `-`. Non-ASCII characters are NOT transliterated
+/// — they act as separators and disappear: `slugify("你好 world")`
+/// is `"world"` and `slugify("Café Menu")` is `"caf-menu"`. Input
+/// with no ASCII letters/digits gives `""`.
+pub fn slugify(s: str) -> str {
+    let cps = codepoints(s)
+    let out = ""
+    let pending_dash = false
+    let i: u64 = 0
+    while i < cps.len() {
+        let cp = cps[i]
+        if is_ascii_alnum(cp) {
+            if pending_dash && !out.is_empty() { out.push("-") }
+            pending_dash = false
+            push_codepoint(mut out, ascii_lower(cp))
+        } else {
+            pending_dash = true
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------- levenshtein
+
+/// Classic Levenshtein edit distance (insert/delete/substitute, each
+/// cost 1) over Unicode scalar values, so `"中文"` vs `"中"` is 1,
+/// not a byte distance. No cap and no transposition: for a capped
+/// Damerau variant std already has `std.text.damerau_levenshtein`.
+/// Runs in O(len(a) * len(b)) time, O(len(b)) memory.
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let ac = codepoints(a)
+    let bc = codepoints(b)
+    if ac.is_empty() { return bc.len() }
+    if bc.is_empty() { return ac.len() }
+    let prev: Vec<u64> = []
+    let j: u64 = 0
+    while j <= bc.len() { prev.push(j); j += 1 }
+    let i: u64 = 1
+    while i <= ac.len() {
+        let cur: Vec<u64> = [i]
+        let k: u64 = 1
+        while k <= bc.len() {
+            let cost: u64 = if ac[i - 1] == bc[k - 1] { 0 } else { 1 }
+            let del = prev[k] + 1
+            let ins = cur[k - 1] + 1
+            let sub = prev[k - 1] + cost
+            let best = if del < ins { del } else { ins }
+            cur.push(if sub < best { sub } else { best })
+            k += 1
+        }
+        prev = cur
+        i += 1
+    }
+    prev[bc.len()]
+}
+
+// ----------------------------------------------------------------- tests
+
+test "char_count counts scalars, len counts bytes" {
+    assert char_count("") == 0
+    assert char_count("hello") == 5
+    assert char_count("héllo中文") == 7
+    assert "héllo中文".len() == 12
+    assert char_count("中文") == 2 && "中文".len() == 6
+}
+
+test "join repeat count wrappers" {
+    let parts: Vec<str> = ["a", "b", "c"]
+    assert join(parts, ", ") == "a, b, c"
+    let none: Vec<str> = []
+    assert join(none, ",") == ""
+    let one: Vec<str> = ["x"]
+    assert join(one, ",") == "x"
+    assert repeat("ab", 3) == "ababab"
+    assert repeat("ab", 0) == ""
+    assert repeat("", 5) == ""
+    assert count_occurrences("abcabc", "bc") == 2
+    assert count_occurrences("aaa", "aa") == 1
+    assert count_occurrences("abc", "") == 0
+    assert count_occurrences("", "a") == 0
+    assert count_occurrences("中文中文", "中文") == 2
+}
+
+test "pad_left and pad_right" {
+    assert pad_left("42", 5, "0") == "00042"
+    assert pad_right("42", 5, "0") == "42000"
+    assert pad_left("hello", 5, " ") == "hello"
+    assert pad_left("hello", 3, " ") == "hello"
+    assert pad_right("hello", 0, " ") == "hello"
+    assert pad_left("", 3, "*") == "***"
+    assert pad_right("", 0, "*") == ""
+    assert pad_left("x", 5, "ab") == "ababx"
+    assert pad_right("x", 5, "ab") == "xabab"
+    assert pad_left("x", 4, "") == "x"
+    // Width is scalar values: 中文 is 2 wide, so 2 pads make 4.
+    assert pad_left("中文", 4, ".") == "..中文"
+    assert pad_right("é", 3, "-") == "é--"
+    assert char_count(pad_left("x", 100, "ab")) == 100
+}
+
+test "truncate with ellipsis" {
+    assert truncate("hello", 5) == "hello"
+    assert truncate("hello", 10) == "hello"
+    assert truncate("hello world", 8) == "hello..."
+    assert truncate("hello world", 4) == "h..."
+    assert truncate("hello", 3) == "..."
+    assert truncate("hello", 2) == ".."
+    assert truncate("hello", 0) == ""
+    assert truncate("", 0) == ""
+    assert truncate("", 5) == ""
+    assert truncate("中文中文中", 4) == "中..."
+    assert truncate("héllo", 4) == "h..."
+    assert char_count(truncate("中文中文中文中文", 7)) == 7
+}
+
+test "case conversions" {
+    assert snake_case("HTTPServerError") == "http_server_error"
+    assert snake_case("fooBar") == "foo_bar"
+    assert snake_case("foo-bar baz") == "foo_bar_baz"
+    assert snake_case("already_snake") == "already_snake"
+    assert snake_case("version2Update") == "version2_update"
+    assert snake_case("") == ""
+    assert snake_case("---") == ""
+    assert snake_case("  spaced  out ") == "spaced_out"
+    assert kebab_case("HTTPServerError") == "http-server-error"
+    assert kebab_case("foo_bar") == "foo-bar"
+    assert camel_case("http_server_error") == "httpServerError"
+    assert camel_case("HTTPServer") == "httpServer"
+    assert camel_case("single") == "single"
+    assert camel_case("") == ""
+    assert pascal_case("http_server_error") == "HttpServerError"
+    assert pascal_case("") == ""
+    // Non-ASCII word characters pass through, case untouched.
+    assert snake_case("中文 Test") == "中文_test"
+}
+
+test "is_blank and split_lines" {
+    assert is_blank("")
+    assert is_blank("   ")
+    assert is_blank("\t\n ")
+    assert !is_blank(" x ")
+    assert !is_blank("中文")
+    let lines = split_lines("a\n\n b \n\t\nc")
+    assert lines.len() == 3
+    assert lines[0] == "a" && lines[1] == " b " && lines[2] == "c"
+    assert split_lines("").len() == 0
+    assert split_lines("\n\n").len() == 0
+    let crlf = split_lines("a\r\n\r\nb\r\n")
+    assert crlf.len() == 2 && crlf[0] == "a" && crlf[1] == "b"
+}
+
+test "slugify ascii only" {
+    assert slugify("Hello, World!") == "hello-world"
+    assert slugify("  --Already--Slugged--  ") == "already-slugged"
+    assert slugify("Blood 0.0.21 release") == "blood-0-0-21-release"
+    assert slugify("") == ""
+    assert slugify("!!!") == ""
+    // Non-ASCII is dropped as a separator, never transliterated.
+    assert slugify("你好 world") == "world"
+    assert slugify("Café Menu") == "caf-menu"
+    assert slugify("中文") == ""
+}
+
+test "levenshtein distance" {
+    assert levenshtein("", "") == 0
+    assert levenshtein("abc", "") == 3
+    assert levenshtein("", "abc") == 3
+    assert levenshtein("abc", "abc") == 0
+    assert levenshtein("kitten", "sitting") == 3
+    assert levenshtein("flaw", "lawn") == 2
+    assert levenshtein("abc", "abd") == 1
+    assert levenshtein("abc", "ac") == 1
+    // Scalar values, not bytes: one Chinese character is one edit.
+    assert levenshtein("中文", "中") == 1
+    assert levenshtein("héllo", "hello") == 1
+    assert levenshtein("aaaa", "bbbb") == 4
+}

@@ -1,0 +1,544 @@
+/// blood_schema — a JSON Schema subset validator for Blood
+/// (pre-alpha 0.0.21), built for validating structured LLM output:
+/// describe the shape you asked the model for, then check the value
+/// it returned and get every violation back with a JSON path such
+/// as `$.user.age` instead of a bare pass/fail.
+///
+/// Zero dependencies and no cross-package coupling: this package
+/// carries its own small `Value` model (the same shape as
+/// `blood_json.Value`), so it works standalone. Supported keywords:
+/// `type` (object / array / string / number / integer / boolean),
+/// `properties`, `required`, `additionalProperties: false`, `enum`,
+/// `minimum`, `maximum`, `minLength`, `maxLength`, `items`.
+/// Anything beyond that subset (pattern, format, allOf/anyOf,
+/// $ref, ...) is out of scope for now — see the README.
+namespace blood_kit.schema
+
+// ---------------------------------------------------------------------------
+// Value model
+// ---------------------------------------------------------------------------
+
+/// A JSON value. Objects keep insertion order (`Vec` of pairs).
+/// Numbers are `f64`, so integers above 2^53 lose precision, as in
+/// most dynamically-typed JSON models.
+@derive(Eq)
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(f64)
+    String(str)
+    Array(Vec<Value>)
+    Object(Vec<(str, Value)>)
+}
+
+pub fn Value.from_bool(b: bool) -> Value { Value.Bool(b) }
+pub fn Value.from_f64(n: f64) -> Value { Value.Number(n) }
+pub fn Value.from_i64(n: i64) -> Value { Value.Number(n.to_f64()) }
+pub fn Value.from_str(s: str) -> Value { Value.String(s.clone()) }
+pub fn Value.array_of(items: Vec<Value>) -> Value { Value.Array(items.clone()) }
+pub fn Value.object_of(pairs: Vec<(str, Value)>) -> Value { Value.Object(pairs.clone()) }
+
+/// `"null"`, `"boolean"`, `"number"`, `"string"`, `"array"` or
+/// `"object"` — JSON Schema type names.
+pub fn Value.kind_name(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "boolean"
+        .Number(_) => "number"
+        .String(_) => "string"
+        .Array(_) => "array"
+        .Object(_) => "object"
+    }
+}
+
+/// The value at `key` in an object (a clone), or `.None`.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object(pairs) => {
+            let i: u64 = 0
+            while i < pairs.len() {
+                if pairs[i].0 == key { return .Some(pairs[i].1.clone()) }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema model
+// ---------------------------------------------------------------------------
+
+/// The `type` keyword. `Any` means "no type constraint" (useful
+/// for enum-only schemas); JSON Schema itself has no such keyword,
+/// it is simply the absence of `type`.
+@derive(Copy, Eq)
+pub enum SchemaType {
+    Any
+    Object
+    Array
+    String
+    Number
+    Integer
+    Boolean
+}
+
+pub fn SchemaType.name(t: SchemaType) -> str {
+    match t {
+        .Any => "any"
+        .Object => "object"
+        .Array => "array"
+        .String => "string"
+        .Number => "number"
+        .Integer => "integer"
+        .Boolean => "boolean"
+    }
+}
+
+/// One schema node. Build with the `Schema.*` constructors and the
+/// `with_*` chainers rather than filling every field by hand:
+///
+///     let user = Schema.object()
+///         .with_property("name", Schema.string().with_min_length(1))
+///         .with_property("age", Schema.integer().with_minimum(0.0))
+///         .with_required(["name", "age"])
+///
+/// Keywords only apply to values of the matching kind, exactly as
+/// in JSON Schema: `minimum` on a string schema is ignored, and a
+/// type mismatch reports one error and stops descending.
+pub struct Schema {
+    pub kind: SchemaType
+    pub properties: Vec<(str, Schema)>
+    pub required: Vec<str>
+    pub enum_values: Vec<Value>
+    pub minimum: Option<f64>
+    pub maximum: Option<f64>
+    pub min_length: Option<u64>
+    pub max_length: Option<u64>
+    pub items: Option<Box<Schema>>
+    pub additional_properties: bool
+}
+
+priv fn blank(kind: SchemaType) -> Schema {
+    Schema {
+        kind,
+        properties: [],
+        required: [],
+        enum_values: [],
+        minimum: .None,
+        maximum: .None,
+        min_length: .None,
+        max_length: .None,
+        items: .None,
+        additional_properties: true,
+    }
+}
+
+pub fn Schema.any() -> Schema { blank(.Any) }
+pub fn Schema.object() -> Schema { blank(.Object) }
+pub fn Schema.array() -> Schema { blank(.Array) }
+pub fn Schema.string() -> Schema { blank(.String) }
+pub fn Schema.number() -> Schema { blank(.Number) }
+pub fn Schema.integer() -> Schema { blank(.Integer) }
+pub fn Schema.boolean() -> Schema { blank(.Boolean) }
+
+/// Declare (or replace) one object property schema.
+pub fn Schema.with_property(move s: Schema, name: str, move prop: Schema) -> Schema {
+    let i: u64 = 0
+    while i < s.properties.len() {
+        if s.properties[i].0 == name {
+            s.properties[i] = (name.clone(), move prop)
+            return s
+        }
+        i += 1
+    }
+    s.properties.push((name.clone(), move prop))
+    s
+}
+
+/// Mark properties as required (appended, duplicates ignored).
+pub fn Schema.with_required(move s: Schema, names: Vec<str>) -> Schema {
+    let i: u64 = 0
+    while i < names.len() {
+        if !contains_str(s.required, names[i]) {
+            s.required.push(names[i].clone())
+        }
+        i += 1
+    }
+    s
+}
+
+/// Restrict the value to this exact set (`enum` keyword).
+pub fn Schema.with_enum(move s: Schema, values: Vec<Value>) -> Schema {
+    s.enum_values = values.clone()
+    s
+}
+
+pub fn Schema.with_minimum(move s: Schema, n: f64) -> Schema {
+    s.minimum = .Some(n)
+    s
+}
+
+pub fn Schema.with_maximum(move s: Schema, n: f64) -> Schema {
+    s.maximum = .Some(n)
+    s
+}
+
+/// `minLength`, counted in bytes (see README: not code points).
+pub fn Schema.with_min_length(move s: Schema, n: u64) -> Schema {
+    s.min_length = .Some(n)
+    s
+}
+
+/// `maxLength`, counted in bytes (see README: not code points).
+pub fn Schema.with_max_length(move s: Schema, n: u64) -> Schema {
+    s.max_length = .Some(n)
+    s
+}
+
+/// Schema every array element must satisfy (`items` keyword).
+pub fn Schema.with_items(move s: Schema, move item_schema: Schema) -> Schema {
+    s.items = .Some(Box.new(move item_schema))
+    s
+}
+
+/// `additionalProperties: false` — reject undeclared object keys.
+pub fn Schema.no_additional_properties(move s: Schema) -> Schema {
+    s.additional_properties = false
+    s
+}
+
+priv fn contains_str(xs: Vec<str>, want: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == want { return true }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+/// One violation: where it happened (`$.user.age`, `$.tags[1]`)
+/// and what rule it broke.
+pub struct ValidationError {
+    pub path: str
+    pub message: str
+}
+
+/// The outcome of `validate`: every violation found, in document
+/// order. An empty `errors` list means the value conforms.
+pub struct ValidationResult {
+    pub errors: Vec<ValidationError>
+}
+
+pub fn ValidationResult.ok(r: ValidationResult) -> bool {
+    r.errors.len() == 0
+}
+
+pub fn ValidationResult.error_count(r: ValidationResult) -> u64 {
+    r.errors.len()
+}
+
+/// One `path: message` line per error, or `"ok"` when valid.
+/// Handy for feeding violations back to an LLM for a retry.
+pub fn ValidationResult.summary(r: ValidationResult) -> str {
+    if r.ok() { return "ok" }
+    let out = ""
+    let i: u64 = 0
+    while i < r.errors.len() {
+        if i > 0 { out.push("\n") }
+        out.push("${r.errors[i].path}: ${r.errors[i].message}")
+        i += 1
+    }
+    out
+}
+
+/// Validate `value` against `schema`, collecting all violations
+/// (validation does not stop at the first error, except that a
+/// type mismatch stops descending into that subtree).
+pub fn validate(value: Value, schema: Schema) -> ValidationResult {
+    let errors: Vec<ValidationError> = []
+    check(value, schema, "$", mut errors)
+    ValidationResult { errors }
+}
+
+pub fn is_valid(value: Value, schema: Schema) -> bool {
+    validate(value, schema).ok()
+}
+
+priv fn fail_at(mut errors: Vec<ValidationError>, path: str, message: str) {
+    errors.push(ValidationError { path: path.clone(), message: message.clone() })
+}
+
+priv fn type_matches(kind: SchemaType, value: Value) -> bool {
+    match kind {
+        .Any => true
+        .Object => value.kind_name() == "object"
+        .Array => value.kind_name() == "array"
+        .String => value.kind_name() == "string"
+        .Boolean => value.kind_name() == "boolean"
+        .Number => value.kind_name() == "number"
+        .Integer => match value {
+            .Number(n) => std.f64.is_finite(n) && n % 1.0 == 0.0
+            _ => false
+        }
+    }
+}
+
+priv fn check(value: Value, schema: Schema, path: str, mut errors: Vec<ValidationError>) {
+    if schema.enum_values.len() > 0 {
+        let found = false
+        let i: u64 = 0
+        while i < schema.enum_values.len() {
+            if schema.enum_values[i] == value { found = true }
+            i += 1
+        }
+        if !found {
+            fail_at(mut errors, path, "value is not one of the allowed enum values")
+        }
+    }
+
+    if !type_matches(schema.kind, value) {
+        fail_at(mut errors, path, "expected ${schema.kind.name()}, got ${value.kind_name()}")
+        return
+    }
+
+    match value {
+        .Number(n) => {
+            match schema.minimum {
+                .Some(lo) => {
+                    if n < lo {
+                        fail_at(mut errors, path, "value ${n} is less than minimum ${lo}")
+                    }
+                }
+                .None => {}
+            }
+            match schema.maximum {
+                .Some(hi) => {
+                    if n > hi {
+                        fail_at(mut errors, path, "value ${n} is greater than maximum ${hi}")
+                    }
+                }
+                .None => {}
+            }
+        }
+        .String(s) => {
+            match schema.min_length {
+                .Some(lo) => {
+                    if s.len() < lo {
+                        fail_at(mut errors, path, "string length ${s.len()} is less than minLength ${lo}")
+                    }
+                }
+                .None => {}
+            }
+            match schema.max_length {
+                .Some(hi) => {
+                    if s.len() > hi {
+                        fail_at(mut errors, path, "string length ${s.len()} is greater than maxLength ${hi}")
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Array(items) => {
+            match schema.items {
+                .Some(boxed) => {
+                    let item_schema = boxed.get()
+                    let i: u64 = 0
+                    while i < items.len() {
+                        check(items[i].clone(), item_schema, "${path}[${i}]", mut errors)
+                        i += 1
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Object(pairs) => {
+            let r: u64 = 0
+            while r < schema.required.len() {
+                if value.get(schema.required[r]).is_none() {
+                    fail_at(mut errors, "${path}.${schema.required[r]}", "missing required property")
+                }
+                r += 1
+            }
+            let p: u64 = 0
+            while p < schema.properties.len() {
+                match value.get(schema.properties[p].0) {
+                    .Some(child) => {
+                        check(child, schema.properties[p].1, "${path}.${schema.properties[p].0}", mut errors)
+                    }
+                    .None => {}
+                }
+                p += 1
+            }
+            if !schema.additional_properties {
+                let k: u64 = 0
+                while k < pairs.len() {
+                    let declared = false
+                    let q: u64 = 0
+                    while q < schema.properties.len() {
+                        if schema.properties[q].0 == pairs[k].0 { declared = true }
+                        q += 1
+                    }
+                    if !declared {
+                        fail_at(mut errors, "${path}.${pairs[k].0}", "additional property is not allowed")
+                    }
+                    k += 1
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn user_schema() -> Schema {
+    Schema.object()
+        .with_property("name", Schema.string().with_min_length(1))
+        .with_property("age", Schema.integer().with_minimum(0.0).with_maximum(150.0))
+        .with_property("role", Schema.string().with_enum([
+            Value.from_str("admin"),
+            Value.from_str("member"),
+            Value.from_str("guest"),
+        ]))
+        .with_property("tags", Schema.array().with_items(Schema.string()))
+        .with_required(["name", "age"])
+}
+
+priv fn good_user() -> Value {
+    Value.object_of([
+        ("name", Value.from_str("lnbo")),
+        ("age", Value.from_i64(19)),
+        ("role", Value.from_str("member")),
+        ("tags", Value.array_of([Value.from_str("blood"), Value.from_str("json")])),
+    ])
+}
+
+test "valid value passes" {
+    let r = validate(good_user(), user_schema())
+    assert r.ok()
+    assert r.error_count() == 0
+    assert r.summary() == "ok"
+    assert is_valid(good_user(), user_schema())
+}
+
+test "missing required property" {
+    let v = Value.object_of([("age", Value.from_i64(19))])
+    let r = validate(v, user_schema())
+    assert !r.ok()
+    assert r.error_count() == 1
+    assert r.errors[0].path == "$.name"
+    assert r.errors[0].message.contains("missing required")
+}
+
+test "type mismatch stops descending" {
+    let v = Value.object_of([
+        ("name", Value.from_str("lnbo")),
+        ("age", Value.from_str("nineteen")),
+    ])
+    let r = validate(v, user_schema())
+    assert r.error_count() == 1
+    assert r.errors[0].path == "$.age"
+    assert r.errors[0].message == "expected integer, got string"
+
+    let not_object = validate(Value.from_i64(3), user_schema())
+    assert not_object.error_count() == 1
+    assert not_object.errors[0].path == "$"
+    assert not_object.errors[0].message == "expected object, got number"
+
+    assert !is_valid(Value.from_f64(1.5), Schema.integer())
+    assert is_valid(Value.from_f64(1.5), Schema.number())
+    assert is_valid(Value.from_f64(2.0), Schema.integer())
+    assert is_valid(Value.from_bool(true), Schema.boolean())
+    assert !is_valid(Value.from_str("true"), Schema.boolean())
+}
+
+test "enum restriction" {
+    let v = Value.object_of([
+        ("name", Value.from_str("lnbo")),
+        ("age", Value.from_i64(19)),
+        ("role", Value.from_str("superuser")),
+    ])
+    let r = validate(v, user_schema())
+    assert r.error_count() == 1
+    assert r.errors[0].path == "$.role"
+    assert r.errors[0].message.contains("enum")
+
+    let color = Schema.any().with_enum([
+        Value.from_str("red"),
+        Value.from_i64(7),
+        Value.Null,
+    ])
+    assert is_valid(Value.from_str("red"), color)
+    assert is_valid(Value.from_i64(7), color)
+    assert is_valid(Value.Null, color)
+    assert !is_valid(Value.from_str("blue"), color)
+}
+
+test "numeric range and string length" {
+    let too_old = Value.object_of([
+        ("name", Value.from_str("lnbo")),
+        ("age", Value.from_i64(200)),
+    ])
+    let r = validate(too_old, user_schema())
+    assert r.error_count() == 1
+    assert r.errors[0].path == "$.age"
+    assert r.errors[0].message.contains("maximum")
+
+    let negative = validate(Value.from_i64(-1), Schema.integer().with_minimum(0.0))
+    assert negative.error_count() == 1
+    assert negative.errors[0].message.contains("minimum")
+
+    let empty_name = Value.object_of([
+        ("name", Value.from_str("")),
+        ("age", Value.from_i64(19)),
+    ])
+    let r2 = validate(empty_name, user_schema())
+    assert r2.error_count() == 1
+    assert r2.errors[0].path == "$.name"
+    assert r2.errors[0].message.contains("minLength")
+
+    assert !is_valid(Value.from_str("toolong"), Schema.string().with_max_length(3))
+    assert is_valid(Value.from_str("abc"), Schema.string().with_max_length(3))
+}
+
+test "nested paths for objects and arrays" {
+    let schema = Schema.object()
+        .with_property("user", user_schema())
+        .with_required(["user"])
+    let v = Value.object_of([
+        ("user", Value.object_of([
+            ("name", Value.from_str("lnbo")),
+            ("age", Value.from_i64(-3)),
+            ("tags", Value.array_of([Value.from_str("ok"), Value.from_i64(42)])),
+        ])),
+    ])
+    let r = validate(v, schema)
+    assert r.error_count() == 2
+    assert r.errors[0].path == "$.user.age"
+    assert r.errors[1].path == "$.user.tags[1]"
+    assert r.summary().contains("$.user.age:")
+    assert r.summary().contains("$.user.tags[1]: expected string, got number")
+}
+
+test "additional properties and multiple errors" {
+    let strict = user_schema().no_additional_properties()
+    let v = Value.object_of([
+        ("age", Value.from_str("old")),
+        ("nickname", Value.from_str("ln")),
+    ])
+    let r = validate(v, strict)
+    assert r.error_count() == 3
+    assert r.errors[0].path == "$.name"
+    assert r.errors[1].path == "$.age"
+    assert r.errors[2].path == "$.nickname"
+    assert r.errors[2].message.contains("additional property")
+    assert validate(good_user(), user_schema()).ok()
+}

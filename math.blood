@@ -1,0 +1,243 @@
+/// blood_math — lightweight, dependency-free math for Blood (pre-alpha 0.0.21).
+/// Scalar helpers, approximations (sqrt / sin / cos / exp), and Vec2 / Vec3.
+/// Note: Blood ships an official `pkg/math`; this is a small teaching-grade
+/// alternative with no dependencies, not a replacement for it.
+namespace blood_kit.math
+
+pub const PI: f64 = 3.141592653589793
+pub const TAU: f64 = 6.283185307179586
+pub const E: f64 = 2.718281828459045
+
+pub fn abs_f(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+pub fn min_f(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+pub fn max_f(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+pub fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 { min_f(max_f(x, lo), hi) }
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+pub fn sign_f(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+}
+
+/// Square root by Newton iteration. Negative input returns 0.
+pub fn sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let guess = if x > 1.0 { x } else { 1.0 }
+    let i: i64 = 0
+    while i < 64 {
+        guess = 0.5 * (guess + x / guess)
+        i += 1
+    }
+    guess
+}
+
+/// Integer power, including negative exponents. pow_int(0, negative) is 0.
+pub fn pow_int(base: f64, exp: i64) -> f64 {
+    if exp == 0 { return 1.0 }
+    let n = exp
+    let b = base
+    if n < 0 {
+        if b == 0.0 { return 0.0 }
+        b = 1.0 / b
+        n = -n
+    }
+    let result = 1.0
+    while n > 0 {
+        if n % 2 == 1 { result = result * b }
+        b = b * b
+        n = n / 2
+    }
+    result
+}
+
+/// e^x by Taylor series with argument halving for accuracy.
+pub fn exp(x: f64) -> f64 {
+    let halvings: i64 = 0
+    let t = x
+    while abs_f(t) > 0.5 {
+        t = t / 2.0
+        halvings += 1
+    }
+    let sum = 1.0
+    let term = 1.0
+    let i: i64 = 1
+    while i <= 24 {
+        term = term * t / i.to_f64()
+        sum = sum + term
+        i += 1
+    }
+    while halvings > 0 {
+        sum = sum * sum
+        halvings -= 1
+    }
+    sum
+}
+
+priv fn reduce_angle(x: f64) -> f64 {
+    let r = x % TAU
+    if r > PI { r = r - TAU }
+    if r < -PI { r = r + TAU }
+    r
+}
+
+/// Sine by Taylor series after range reduction to [-PI, PI].
+pub fn sin(x: f64) -> f64 {
+    let r = reduce_angle(x)
+    let sum = r
+    let term = r
+    let i: i64 = 1
+    while i <= 12 {
+        let n = (2 * i).to_f64()
+        term = -term * r * r / (n * (n + 1.0))
+        sum = sum + term
+        i += 1
+    }
+    sum
+}
+
+/// Cosine by Taylor series after range reduction to [-PI, PI].
+pub fn cos(x: f64) -> f64 {
+    let r = reduce_angle(x)
+    let sum = 1.0
+    let term = 1.0
+    let i: i64 = 1
+    while i <= 12 {
+        let n = (2 * i - 1).to_f64()
+        term = -term * r * r / (n * (n + 1.0))
+        sum = sum + term
+        i += 1
+    }
+    sum
+}
+
+pub fn deg_to_rad(deg: f64) -> f64 { deg * PI / 180.0 }
+pub fn rad_to_deg(rad: f64) -> f64 { rad * 180.0 / PI }
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn Vec2.scale(a: Vec2, s: f64) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 { a.x * b.x + a.y * b.y }
+pub fn Vec2.length(a: Vec2) -> f64 { sqrt(Vec2.dot(a, a)) }
+pub fn Vec2.normalize(a: Vec2) -> Vec2 {
+    let len = Vec2.length(a)
+    if len == 0.0 { Vec2 { x: 0.0, y: 0.0 } } else { Vec2.scale(a, 1.0 / len) }
+}
+pub fn Vec2.distance(a: Vec2, b: Vec2) -> f64 { Vec2.length(Vec2.sub(a, b)) }
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    Vec2 { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) }
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+pub fn Vec3.length(a: Vec3) -> f64 { sqrt(Vec3.dot(a, a)) }
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let len = Vec3.length(a)
+    if len == 0.0 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } } else { Vec3.scale(a, 1.0 / len) }
+}
+
+
+pub fn tan(x: f64) -> f64 { sin(x) / cos(x) }
+pub fn floor_f(x: f64) -> f64 {
+    let i = x.to_i64()
+    if x < 0.0 && x != i.to_f64() { (i - 1).to_f64() } else { i.to_f64() }
+}
+pub fn ceil_f(x: f64) -> f64 { -floor_f(-x) }
+pub fn round_f(x: f64) -> f64 { floor_f(x + 0.5) }
+pub fn fract(x: f64) -> f64 { x - floor_f(x) }
+pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = clamp_f((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+pub fn inverse_lerp(a: f64, b: f64, v: f64) -> f64 { (v - a) / (b - a) }
+pub fn Vec2.perp(a: Vec2) -> Vec2 { Vec2 { x: -a.y, y: a.x } }
+pub fn Vec2.rotate(a: Vec2, angle: f64) -> Vec2 {
+    let c = cos(angle)
+    let s = sin(angle)
+    Vec2 { x: a.x * c - a.y * s, y: a.x * s + a.y * c }
+}
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f64 { Vec3.length(Vec3.sub(a, b)) }
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), z: lerp(a.z, b.z, t) }
+}
+
+test "extra scalar and vector helpers" {
+    assert approx(tan(0.0), 0.0)
+    assert floor_f(2.7) == 2.0
+    assert floor_f(-2.3) == -3.0
+    assert ceil_f(2.1) == 3.0
+    assert round_f(2.5) == 3.0
+    assert approx(fract(2.25), 0.25)
+    assert smoothstep(0.0, 1.0, 0.5) == 0.5
+    assert inverse_lerp(0.0, 10.0, 2.5) == 0.25
+    let r = Vec2.rotate(Vec2.new(1.0, 0.0), PI / 2.0)
+    assert approx(r.x, 0.0) && approx(r.y, 1.0)
+    assert Vec2.perp(Vec2.new(1.0, 0.0)).y == 1.0
+}
+
+priv fn approx(a: f64, b: f64) -> bool { abs_f(a - b) < 0.000001 }
+
+test "scalar helpers" {
+    assert abs_f(-3.5) == 3.5
+    assert min_f(2.0, 5.0) == 2.0
+    assert max_f(2.0, 5.0) == 5.0
+    assert clamp_f(9.0, 0.0, 4.0) == 4.0
+    assert clamp_f(-9.0, 0.0, 4.0) == 0.0
+    assert lerp(0.0, 10.0, 0.25) == 2.5
+    assert sign_f(-2.0) == -1.0
+}
+
+test "approximations" {
+    assert approx(sqrt(144.0), 12.0)
+    assert approx(sqrt(2.0), 1.4142135623730951)
+    assert approx(pow_int(2.0, 10), 1024.0)
+    assert approx(pow_int(2.0, -2), 0.25)
+    assert approx(exp(1.0), E)
+    assert approx(exp(0.0), 1.0)
+    assert approx(sin(0.0), 0.0)
+    assert approx(sin(PI / 2.0), 1.0)
+    assert approx(cos(0.0), 1.0)
+    assert approx(cos(PI), -1.0)
+    assert approx(sin(0.7) * sin(0.7) + cos(0.7) * cos(0.7), 1.0)
+}
+
+test "vec2" {
+    let a = Vec2.new(3.0, 4.0)
+    let b = Vec2.new(1.0, 2.0)
+    assert Vec2.dot(a, b) == 11.0
+    assert approx(Vec2.length(a), 5.0)
+    let n = Vec2.normalize(a)
+    assert approx(Vec2.length(n), 1.0)
+    assert Vec2.add(a, b).x == 4.0
+    assert approx(Vec2.distance(a, a), 0.0)
+}
+
+test "vec3" {
+    let x = Vec3.new(1.0, 0.0, 0.0)
+    let y = Vec3.new(0.0, 1.0, 0.0)
+    let z = Vec3.cross(x, y)
+    assert z.z == 1.0
+    assert Vec3.dot(x, y) == 0.0
+    assert approx(Vec3.length(Vec3.new(2.0, 3.0, 6.0)), 7.0)
+}

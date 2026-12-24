@@ -1,0 +1,197 @@
+/// blood_log — small structured logging for Blood (pre-alpha 0.0.21).
+///
+/// A `Level` enum, a pure `format` function, and a `Logger` that filters
+/// below a minimum level, stamps each emitted line with a sequence number,
+/// and writes to stdout. Zero dependencies; only `std` basics.
+///
+/// Note: Blood ships an official `std.log` with fields, spans and sinks.
+/// This is a small, readable alternative for learning and small tools,
+/// not a replacement: no timestamps (sequence numbers instead), no file
+/// or network sinks, no structured fields yet.
+namespace blood_kit.log
+
+/// Log severity, least to most severe: Debug < Info < Warn < Error.
+@derive(Copy, Eq)
+pub enum Level {
+    Debug
+    Info
+    Warn
+    Error
+}
+
+/// Numeric rank for ordering: Debug 0, Info 1, Warn 2, Error 3.
+pub fn Level.rank(level: Level) -> u64 {
+    match level {
+        .Debug => 0,
+        .Info => 1,
+        .Warn => 2,
+        .Error => 3,
+    }
+}
+
+/// Uppercase tag used in formatted lines: "DEBUG", "INFO", "WARN", "ERROR".
+pub fn Level.name(level: Level) -> str {
+    match level {
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
+}
+
+/// True when `level` is at or above the `min_level` threshold.
+pub fn Level.enabled(level: Level, min_level: Level) -> bool {
+    level.rank() >= min_level.rank()
+}
+
+/// Format one log line without a sequence number: `"[INFO] message"`.
+/// Pure: no I/O, so it is trivially testable and reusable for any sink.
+pub fn format(level: Level, msg: str) -> str {
+    "[${level.name()}] ${msg}"
+}
+
+priv fn pad_seq(seq: u64) -> str {
+    if seq < 10 { "000${seq}" }
+    else if seq < 100 { "00${seq}" }
+    else if seq < 1000 { "0${seq}" }
+    else { "${seq}" }
+}
+
+/// Format one log line with a sequence number: `"[#0001] [INFO] message"`.
+/// The sequence number is a stand-in for a timestamp: it orders lines
+/// within one process run without needing a clock capability.
+pub fn format_seq(seq: u64, level: Level, msg: str) -> str {
+    "[#${pad_seq(seq)}] ${format(level, msg)}"
+}
+
+/// A logger with a minimum level and a count of emitted lines.
+/// Lines below `min_level` are dropped and do not consume a sequence
+/// number, so emitted numbers are gapless: 1, 2, 3, ...
+///
+/// `Logger` is `Copy`; copying one forks its sequence, so keep a
+/// single logger when gapless numbering matters.
+@derive(Copy)
+pub struct Logger {
+    pub min_level: Level
+    pub seq: u64
+}
+
+/// A logger that emits lines at or above `min_level`.
+pub fn Logger.new(min_level: Level) -> Logger {
+    Logger { min_level, seq: 0 }
+}
+
+/// A logger at the usual default threshold, Info.
+pub fn Logger.default() -> Logger { Logger.new(Level.Info) }
+
+/// Change the threshold; takes effect on the next line.
+pub fn Logger.set_min_level(mut logger: Logger, min_level: Level) {
+    logger.min_level = min_level
+}
+
+/// True when this logger would emit a line at `level`.
+pub fn Logger.enabled(logger: Logger, level: Level) -> bool {
+    level.enabled(logger.min_level)
+}
+
+/// Render a line if it passes the filter, advancing the sequence number.
+/// Returns `.None` for a filtered line. Pure apart from the counter, so
+/// callers can send the line to any sink (a file, a buffer, a test).
+pub fn Logger.render(mut logger: Logger, level: Level, msg: str) -> Option<str> {
+    if !logger.enabled(level) { return .None }
+    logger.seq += 1
+    .Some(format_seq(logger.seq, level, msg))
+}
+
+/// Write a line to stdout if it passes the filter, with a trailing
+/// newline. Filtered lines write nothing.
+pub fn Logger.log(mut logger: Logger, level: Level, msg: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let line = logger.render(level, msg)
+    if line is .Some(text) {
+        std.sys.Stdio.write_out("${text}\n")?
+    }
+}
+
+/// Log at Debug. See `Logger.log`.
+pub fn Logger.debug(mut logger: Logger, msg: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    logger.log(Level.Debug, msg)?
+}
+
+/// Log at Info. See `Logger.log`.
+pub fn Logger.info(mut logger: Logger, msg: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    logger.log(Level.Info, msg)?
+}
+
+/// Log at Warn. See `Logger.log`.
+pub fn Logger.warn(mut logger: Logger, msg: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    logger.log(Level.Warn, msg)?
+}
+
+/// Log at Error. See `Logger.log`.
+pub fn Logger.error(mut logger: Logger, msg: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    logger.log(Level.Error, msg)?
+}
+
+test "level ranks and names" {
+    assert Level.Debug.rank() == 0
+    assert Level.Info.rank() == 1
+    assert Level.Warn.rank() == 2
+    assert Level.Error.rank() == 3
+    assert Level.Debug.name() == "DEBUG"
+    assert Level.Error.name() == "ERROR"
+}
+
+test "format lines" {
+    assert format(Level.Debug, "starting") == "[DEBUG] starting"
+    assert format(Level.Info, "ready") == "[INFO] ready"
+    assert format(Level.Warn, "slow") == "[WARN] slow"
+    assert format(Level.Error, "failed") == "[ERROR] failed"
+    assert format(Level.Info, "") == "[INFO] "
+}
+
+test "format seq pads to four digits" {
+    assert format_seq(1, Level.Info, "ready") == "[#0001] [INFO] ready"
+    assert format_seq(42, Level.Warn, "slow") == "[#0042] [WARN] slow"
+    assert format_seq(12345, Level.Error, "failed") == "[#12345] [ERROR] failed"
+}
+
+test "level filtering" {
+    assert Level.Debug.enabled(Level.Debug)
+    assert !Level.Debug.enabled(Level.Info)
+    assert Level.Info.enabled(Level.Info)
+    assert Level.Error.enabled(Level.Warn)
+    assert !Level.Warn.enabled(Level.Error)
+}
+
+test "logger render filters and sequences" {
+    let logger = Logger.new(Level.Warn)
+    assert !logger.enabled(Level.Info)
+    assert logger.enabled(Level.Error)
+    // Filtered: no line, and no sequence number consumed.
+    assert logger.render(Level.Info, "hidden") is .None
+    assert logger.seq == 0
+    let first = logger.render(Level.Warn, "careful")
+    assert first is .Some(text) && text == "[#0001] [WARN] careful"
+    let second = logger.render(Level.Error, "broken")
+    assert second is .Some(text) && text == "[#0002] [ERROR] broken"
+    assert logger.seq == 2
+}
+
+test "logger default and set_min_level" {
+    let logger = Logger.default()
+    assert logger.min_level == Level.Info
+    assert logger.render(Level.Debug, "hidden") is .None
+    logger.set_min_level(Level.Debug)
+    let line = logger.render(Level.Debug, "now visible")
+    assert line is .Some(text) && text == "[#0001] [DEBUG] now visible"
+}

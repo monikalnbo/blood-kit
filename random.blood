@@ -1,0 +1,321 @@
+/// blood_random — seeded pseudo-random numbers for Blood (pre-alpha 0.0.21).
+///
+/// Algorithm: xoshiro256** (Blackman & Vigna) with a 256-bit state, seeded
+/// from a single u64 through splitmix64. Same seed, same sequence, on every
+/// platform: all arithmetic is wrapping u64, so results do not depend on the
+/// host.
+///
+/// NOT cryptographically secure. The state can be recovered from outputs, so
+/// never use this for keys, tokens, passwords, or anything an attacker should
+/// not predict. For unpredictable bytes use `std.sys.Random.bytes` (the host
+/// CSPRNG service); `Rng.from_system` below seeds this generator from it when
+/// you want a fast stream that merely starts unpredictably.
+///
+/// Note: Blood's std already ships `std.rand.Rng` (splitmix64-based) and
+/// `std.sys.Random`. This package is a small, dependency-free alternative
+/// with a longer-period generator (2^256 - 1) and an explicit, stable
+/// sequence contract, not a replacement for either.
+namespace blood_kit.random
+
+/// A xoshiro256** generator. Copying an Rng forks the stream: both copies
+/// produce the same subsequent values.
+@derive(Copy)
+pub struct Rng {
+    priv s0: u64
+    priv s1: u64
+    priv s2: u64
+    priv s3: u64
+}
+
+/// splitmix64 step: advances `state` by the golden-ratio gamma and returns a
+/// well-mixed word. Used only to expand a u64 seed into the 256-bit xoshiro
+/// state (a raw seed would leave most state bits zero).
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// Create a generator from a seed. Every u64 is a valid seed, including 0
+/// (splitmix64 expansion never yields the all-zero state xoshiro forbids).
+pub fn Rng.new(seed: u64) -> Rng {
+    let state = seed
+    let s0 = splitmix64(mut state)
+    let s1 = splitmix64(mut state)
+    let s2 = splitmix64(mut state)
+    let s3 = splitmix64(mut state)
+    Rng { s0, s1, s2, s3 }
+}
+
+/// Restart the stream from a new seed, discarding the current state.
+pub fn Rng.reseed(mut r: Rng, seed: u64) {
+    let fresh = Rng.new(seed)
+    r.s0 = fresh.s0
+    r.s1 = fresh.s1
+    r.s2 = fresh.s2
+    r.s3 = fresh.s3
+}
+
+/// Seed from the host CSPRNG (`std.sys.Random`, 8 bytes). The stream itself
+/// is still this package's non-cryptographic generator; only the starting
+/// point is unpredictable.
+pub fn Rng.from_system() -> Rng needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(8)?
+    let seed: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        seed = (seed << 8) | bytes[i].to_u64()
+        i += 1
+    }
+    Rng.new(seed)
+}
+
+/// Next 64 random bits. This is the core xoshiro256** step; every other
+/// method is built on it.
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let result = (r.s1.wrapping_mul(5)).rotate_left(7).wrapping_mul(9)
+    let t = r.s1 << 17
+    r.s2 = r.s2 ^ r.s0
+    r.s3 = r.s3 ^ r.s1
+    r.s1 = r.s1 ^ r.s2
+    r.s0 = r.s0 ^ r.s3
+    r.s2 = r.s2 ^ t
+    r.s3 = r.s3.rotate_left(45)
+    result
+}
+
+/// Next 32 random bits (the high half of a 64-bit draw).
+pub fn Rng.next_u32(mut r: Rng) -> u32 {
+    (r.next_u64() >> 32).to_u32()
+}
+
+/// Uniform f64 in [0, 1): the top 53 bits of a draw, scaled by 2^-53.
+/// 1.0 is never returned.
+pub fn Rng.next_f64(mut r: Rng) -> f64 {
+    (r.next_u64() >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// Uniform f64 in [lo, hi). If hi <= lo, returns lo.
+pub fn Rng.range_f64(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    if hi <= lo { return lo }
+    lo + r.next_f64() * (hi - lo)
+}
+
+/// Uniform u64 in [0, n), without modulo bias (rejection sampling: draws
+/// below 2^64 mod n are discarded). below(0) and below(1) return 0.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let threshold = (0u64).wrapping_sub(n) % n
+    let x = r.next_u64()
+    while x < threshold {
+        x = r.next_u64()
+    }
+    x % n
+}
+
+/// Uniform u64 in [lo, hi). If hi <= lo, returns lo.
+pub fn Rng.range_u64(mut r: Rng, lo: u64, hi: u64) -> u64 {
+    if hi <= lo { return lo }
+    lo + r.below(hi - lo)
+}
+
+/// Uniform i64 in [lo, hi). If hi <= lo, returns lo. Works across the whole
+/// i64 range (the width is computed in wrapping u64 arithmetic).
+pub fn Rng.range_i64(mut r: Rng, lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    let width = hi.to_u64().wrapping_sub(lo.to_u64())
+    lo.wrapping_add(r.below(width).to_i64())
+}
+
+/// A fair coin flip.
+pub fn Rng.next_bool(mut r: Rng) -> bool {
+    (r.next_u64() >> 63) == 1
+}
+
+/// Fill `buf` with random bytes, 8 per draw (little-endian order).
+pub fn Rng.fill_bytes(mut r: Rng, mut buf: Vec<u8>) {
+    let i: u64 = 0
+    while i < buf.len() {
+        let word = r.next_u64()
+        let k: u64 = 0
+        while k < 8 && i + k < buf.len() {
+            buf[i + k] = (word >> (k * 8)).to_u8()
+            k += 1
+        }
+        i += 8
+    }
+}
+
+/// In-place Fisher-Yates shuffle. Every permutation is equally likely.
+pub fn Rng.shuffle<T: std.Clone>(mut r: Rng, mut xs: Vec<T>) {
+    let i: u64 = xs.len()
+    while i > 1 {
+        i -= 1
+        let j = r.below(i + 1)
+        let tmp = xs[i].clone()
+        xs[i] = xs[j].clone()
+        xs[j] = tmp
+    }
+}
+
+/// Pick one element uniformly at random, or .None for an empty Vec.
+pub fn Rng.choice<T: std.Clone>(mut r: Rng, xs: Vec<T>) -> Option<T> {
+    if xs.is_empty() { return .None }
+    .Some(xs[r.below(xs.len())].clone())
+}
+
+test "known sequence for seed 42" {
+    // Reference values computed independently from the xoshiro256**
+    // definition with splitmix64 seeding; this pins the sequence contract.
+    let r = Rng.new(42)
+    assert r.next_u64() == 1546998764402558742
+    assert r.next_u64() == 6990951692964543102
+    assert r.next_u64() == 12544586762248559009
+    assert r.next_u64() == 17057574109182124193
+    assert r.next_u64() == 18295552978065317476
+}
+
+test "same seed reproduces, different seed diverges" {
+    let a = Rng.new(12345)
+    let b = Rng.new(12345)
+    let c = Rng.new(54321)
+    let diverged = false
+    let i: i64 = 0
+    while i < 1000 {
+        let x = a.next_u64()
+        assert x == b.next_u64()
+        if x != c.next_u64() { diverged = true }
+        i += 1
+    }
+    assert diverged
+}
+
+test "seed zero is not degenerate" {
+    let r = Rng.new(0)
+    assert r.next_u64() == 11091344671253066420
+    assert r.next_u64() != 0
+}
+
+test "reseed restarts the stream" {
+    let r = Rng.new(7)
+    let first = r.next_u64()
+    r.next_u64()
+    r.next_u64()
+    r.reseed(7)
+    assert r.next_u64() == first
+}
+
+test "next_f64 stays in [0, 1) with mean near 0.5" {
+    let r = Rng.new(2026)
+    let sum = 0.0
+    let n: i64 = 10000
+    let i: i64 = 0
+    while i < n {
+        let x = r.next_f64()
+        assert x >= 0.0 && x < 1.0
+        sum = sum + x
+        i += 1
+    }
+    let mean = sum / n.to_f64()
+    assert mean > 0.48 && mean < 0.52
+}
+
+test "bucket distribution is roughly uniform" {
+    let r = Rng.new(99)
+    let buckets: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let i: i64 = 0
+    while i < 10000 {
+        let b = r.below(10)
+        buckets[b] = buckets[b] + 1
+        i += 1
+    }
+    let k: u64 = 0
+    while k < 10 {
+        assert buckets[k] > 800 && buckets[k] < 1200
+        k += 1
+    }
+}
+
+test "below and ranges respect bounds" {
+    let r = Rng.new(31337)
+    assert r.below(0) == 0
+    assert r.below(1) == 0
+    let i: i64 = 0
+    while i < 10000 {
+        let d = r.range_i64(1, 7)
+        assert d >= 1 && d < 7
+        let neg = r.range_i64(-50, -10)
+        assert neg >= -50 && neg < -10
+        let wide = r.range_i64(-1000000000, 1000000000)
+        assert wide >= -1000000000 && wide < 1000000000
+        let u = r.range_u64(100, 200)
+        assert u >= 100 && u < 200
+        let f = r.range_f64(2.5, 3.5)
+        assert f >= 2.5 && f < 3.5
+        i += 1
+    }
+    assert r.range_i64(5, 5) == 5
+    assert r.range_i64(5, 4) == 5
+    assert r.range_u64(9, 9) == 9
+    assert r.range_f64(1.5, 1.5) == 1.5
+}
+
+test "shuffle is a reproducible permutation" {
+    let a: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let b: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let ra = Rng.new(42)
+    ra.shuffle(mut a)
+    let rb = Rng.new(42)
+    rb.shuffle(mut b)
+    let sum: i64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i] == b[i]
+        assert a.contains(i.to_i64() + 1)
+        sum += a[i]
+        i += 1
+    }
+    assert sum == 55
+    let words: Vec<str> = ["a", "b", "c", "d"]
+    let rw = Rng.new(1)
+    rw.shuffle(mut words)
+    assert words.contains("a") && words.contains("d")
+    let empty: Vec<i64> = []
+    rw.shuffle(mut empty)
+    assert empty.is_empty()
+}
+
+test "choice picks a member or none" {
+    let r = Rng.new(2024)
+    let xs: Vec<str> = ["red", "green", "blue"]
+    let i: i64 = 0
+    while i < 100 {
+        let pick = r.choice(xs) ?? "missing"
+        assert pick == "red" || pick == "green" || pick == "blue"
+        i += 1
+    }
+    let empty: Vec<i64> = []
+    assert r.choice(empty) is .None
+}
+
+test "fill_bytes and next_bool" {
+    let r = Rng.new(8)
+    let buf: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    r.fill_bytes(mut buf)
+    let any_nonzero = false
+    let i: u64 = 0
+    while i < buf.len() {
+        if buf[i] != 0 { any_nonzero = true }
+        i += 1
+    }
+    assert any_nonzero
+    let heads: i64 = 0
+    let k: i64 = 0
+    while k < 10000 {
+        if r.next_bool() { heads += 1 }
+        k += 1
+    }
+    assert heads > 4600 && heads < 5400
+}

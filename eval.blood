@@ -1,0 +1,434 @@
+/// blood_eval — a tiny evaluation framework for Blood
+/// (pre-alpha 0.0.21): define cases (name / input / expected),
+/// feed in the outputs your system-under-test produced, and get a
+/// summary report with a pass rate and a failure list.
+///
+/// Built for LLM / agent evals, where the "system under test" is
+/// usually an async model call this library cannot make for you.
+/// So there is deliberately no callback/closure hook: you run your
+/// model however you like, then hand outputs to the `Runner` by
+/// case name (`run_all`) or one at a time (`run_one`). Assertions
+/// return `Assertion` values instead of trapping, so one bad case
+/// never aborts the whole run. Zero dependencies.
+namespace blood_kit.eval
+
+// ---------------------------------------------------------------------------
+// Assertions: values, not traps
+// ---------------------------------------------------------------------------
+
+/// The outcome of one check. `message` explains the outcome either
+/// way, so reports can show *why* something failed.
+pub struct Assertion {
+    pub passed: bool
+    pub message: str
+}
+
+pub fn Assertion.pass(message: str) -> Assertion {
+    Assertion { passed: true, message: message.clone() }
+}
+
+pub fn Assertion.fail(message: str) -> Assertion {
+    Assertion { passed: false, message: message.clone() }
+}
+
+pub fn assert_true(condition: bool, label: str) -> Assertion {
+    if condition {
+        Assertion.pass("${label}: true")
+    } else {
+        Assertion.fail("${label}: expected true, got false")
+    }
+}
+
+pub fn assert_equals(actual: str, expected: str) -> Assertion {
+    if actual == expected {
+        Assertion.pass("output equals expected")
+    } else {
+        Assertion.fail("expected \"${expected}\", got \"${actual}\"")
+    }
+}
+
+pub fn assert_contains(haystack: str, needle: str) -> Assertion {
+    if haystack.contains(needle) {
+        Assertion.pass("output contains \"${needle}\"")
+    } else {
+        Assertion.fail("expected output to contain \"${needle}\", got \"${haystack}\"")
+    }
+}
+
+pub fn assert_not_contains(haystack: str, needle: str) -> Assertion {
+    if haystack.contains(needle) {
+        Assertion.fail("expected output not to contain \"${needle}\", got \"${haystack}\"")
+    } else {
+        Assertion.pass("output does not contain \"${needle}\"")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------
+
+/// How a case compares the actual output with `expected`.
+/// `IsTrue` expects the output text `"true"` (case-sensitive) and
+/// ignores `expected`; use it for boolean-scored outputs, or score
+/// with `assert_true` + `Runner.record_assertion` for anything
+/// richer.
+@derive(Copy, Eq)
+pub enum CheckMode {
+    Equals
+    Contains
+    NotContains
+    IsTrue
+}
+
+/// One eval case: what goes in, what should come out, and how to
+/// compare. `input` is carried for reporting/debugging — this
+/// library never sends it anywhere.
+pub struct EvalCase {
+    pub name: str
+    pub input: str
+    pub expected: str
+    pub mode: CheckMode
+}
+
+pub fn EvalCase.equals(name: str, input: str, expected: str) -> EvalCase {
+    EvalCase { name: name.clone(), input: input.clone(), expected: expected.clone(), mode: .Equals }
+}
+
+pub fn EvalCase.contains(name: str, input: str, expected: str) -> EvalCase {
+    EvalCase { name: name.clone(), input: input.clone(), expected: expected.clone(), mode: .Contains }
+}
+
+pub fn EvalCase.not_contains(name: str, input: str, forbidden: str) -> EvalCase {
+    EvalCase { name: name.clone(), input: input.clone(), expected: forbidden.clone(), mode: .NotContains }
+}
+
+pub fn EvalCase.is_true(name: str, input: str) -> EvalCase {
+    EvalCase { name: name.clone(), input: input.clone(), expected: "true", mode: .IsTrue }
+}
+
+/// Score one output against one case without recording anything.
+pub fn evaluate(case: EvalCase, output: str) -> Assertion {
+    match case.mode {
+        .Equals => assert_equals(output, case.expected)
+        .Contains => assert_contains(output, case.expected)
+        .NotContains => assert_not_contains(output, case.expected)
+        .IsTrue => assert_true(output == "true", case.name)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results and report
+// ---------------------------------------------------------------------------
+
+/// One scored case, kept whole so failures can be inspected.
+pub struct CaseResult {
+    pub name: str
+    pub passed: bool
+    pub detail: str
+    pub input: str
+    pub expected: str
+    pub actual: str
+}
+
+/// Aggregate of a run: counts plus every `CaseResult`.
+pub struct Report {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub results: Vec<CaseResult>
+}
+
+/// Passed / total in `0.0..=1.0`; an empty report rates 0.
+pub fn Report.pass_rate(r: Report) -> f64 {
+    if r.total == 0 { 0.0 } else { r.passed.to_f64() / r.total.to_f64() }
+}
+
+pub fn Report.all_passed(r: Report) -> bool {
+    r.total > 0 && r.failed == 0
+}
+
+/// Only the failing results, in run order.
+pub fn Report.failures(r: Report) -> Vec<CaseResult> {
+    let out: Vec<CaseResult> = []
+    let i: u64 = 0
+    while i < r.results.len() {
+        if !r.results[i].passed {
+            out.push(r.results[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Human-readable report, e.g.
+///
+///     eval report: 2/3 passed (66.7%)
+///     PASS greeting
+///     FAIL capital: expected output to contain "Paris", got "London"
+///     PASS refusal
+pub fn Report.to_text(r: Report) -> str {
+    let out = "eval report: ${r.passed}/${r.total} passed (${percent_text(r.passed, r.total)}%)"
+    let i: u64 = 0
+    while i < r.results.len() {
+        out.push("\n")
+        if r.results[i].passed {
+            out.push("PASS ${r.results[i].name}")
+        } else {
+            out.push("FAIL ${r.results[i].name}: ${r.results[i].detail}")
+        }
+        i += 1
+    }
+    out
+}
+
+/// One-decimal percentage without float formatting surprises:
+/// `percent_text(2, 3)` is `"66.7"`, `percent_text(0, 0)` is `"0.0"`.
+priv fn percent_text(passed: u64, total: u64) -> str {
+    if total == 0 { return "0.0" }
+    let tenths = (passed * 1000 + total / 2) / total
+    "${tenths / 10}.${tenths % 10}"
+}
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+/// Holds the case set and the results recorded so far.
+///
+///     let runner = Runner.new()
+///     runner.add(EvalCase.contains("capital", "Capital of France?", "Paris"))
+///     runner.run_one("capital", model_output)
+///     let report = runner.report()
+///
+/// Recording a result for a name that already has one replaces it,
+/// so re-running a case after a fix updates the report instead of
+/// double-counting.
+pub struct Runner {
+    pub cases: Vec<EvalCase>
+    pub results: Vec<CaseResult>
+}
+
+pub fn Runner.new() -> Runner {
+    Runner { cases: [], results: [] }
+}
+
+/// Add a case. A second case with the same name replaces the first.
+pub fn Runner.add(mut r: Runner, move case: EvalCase) {
+    let i: u64 = 0
+    while i < r.cases.len() {
+        if r.cases[i].name == case.name {
+            r.cases[i] = move case
+            return
+        }
+        i += 1
+    }
+    r.cases.push(move case)
+}
+
+pub fn Runner.case_count(r: Runner) -> u64 {
+    r.cases.len()
+}
+
+/// Score `output` against the named case and record the result.
+/// Returns false (recording nothing) when no case has that name.
+pub fn Runner.run_one(mut r: Runner, name: str, output: str) -> bool {
+    let i: u64 = 0
+    while i < r.cases.len() {
+        if r.cases[i].name == name {
+            let case = r.cases[i].clone()
+            let verdict = evaluate(case, output)
+            r.record(CaseResult {
+                name: case.name.clone(),
+                passed: verdict.passed,
+                detail: verdict.message.clone(),
+                input: case.input.clone(),
+                expected: case.expected.clone(),
+                actual: output.clone(),
+            })
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Score a whole batch: `outputs` maps case name to the output
+/// your system produced for it. Cases with no matching output are
+/// recorded as failures (`"no output provided"`), never skipped
+/// silently. Extra outputs for unknown names are ignored.
+pub fn Runner.run_all(mut r: Runner, outputs: Vec<(str, str)>) {
+    let i: u64 = 0
+    while i < r.cases.len() {
+        let case = r.cases[i].clone()
+        let found = false
+        let j: u64 = 0
+        while j < outputs.len() {
+            if outputs[j].0 == case.name {
+                r.run_one(case.name, outputs[j].1)
+                found = true
+            }
+            j += 1
+        }
+        if !found {
+            r.record(CaseResult {
+                name: case.name.clone(),
+                passed: false,
+                detail: "no output provided",
+                input: case.input.clone(),
+                expected: case.expected.clone(),
+                actual: "",
+            })
+        }
+        i += 1
+    }
+}
+
+/// Record a hand-scored assertion (custom scoring logic the
+/// built-in modes cannot express) under `name`.
+pub fn Runner.record_assertion(mut r: Runner, name: str, verdict: Assertion) {
+    r.record(CaseResult {
+        name: name.clone(),
+        passed: verdict.passed,
+        detail: verdict.message.clone(),
+        input: "",
+        expected: "",
+        actual: "",
+    })
+}
+
+priv fn Runner.record(mut r: Runner, move result: CaseResult) {
+    let i: u64 = 0
+    while i < r.results.len() {
+        if r.results[i].name == result.name {
+            r.results[i] = move result
+            return
+        }
+        i += 1
+    }
+    r.results.push(move result)
+}
+
+/// Snapshot the current results as a `Report`. Cases that were
+/// never run do not count toward the total.
+pub fn Runner.report(r: Runner) -> Report {
+    let passed: u64 = 0
+    let i: u64 = 0
+    while i < r.results.len() {
+        if r.results[i].passed { passed += 1 }
+        i += 1
+    }
+    Report {
+        total: r.results.len(),
+        passed,
+        failed: r.results.len() - passed,
+        results: r.results.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_runner() -> Runner {
+    let runner = Runner.new()
+    runner.add(EvalCase.contains("capital", "Capital of France?", "Paris"))
+    runner.add(EvalCase.equals("greeting", "Say hi", "hello"))
+    runner.add(EvalCase.is_true("arithmetic", "Is 2+2=4?"))
+    runner
+}
+
+test "assertion helpers return values" {
+    assert assert_true(true, "flag").passed
+    assert !assert_true(false, "flag").passed
+    assert assert_true(false, "flag").message.contains("expected true")
+    assert assert_equals("a", "a").passed
+    assert !assert_equals("a", "b").passed
+    assert assert_equals("a", "b").message.contains("expected \"b\", got \"a\"")
+    assert assert_contains("hello world", "world").passed
+    assert !assert_contains("hello", "world").passed
+    assert assert_not_contains("hello", "world").passed
+    assert !assert_not_contains("hello world", "world").passed
+}
+
+test "all cases pass" {
+    let runner = sample_runner()
+    assert runner.case_count() == 3
+    runner.run_all([
+        ("capital", "The capital is Paris."),
+        ("greeting", "hello"),
+        ("arithmetic", "true"),
+    ])
+    let report = runner.report()
+    assert report.total == 3
+    assert report.passed == 3
+    assert report.failed == 0
+    assert report.all_passed()
+    assert report.pass_rate() == 1.0
+    assert report.failures().len() == 0
+    assert report.to_text().contains("3/3 passed (100.0%)")
+}
+
+test "partial failure with failure list" {
+    let runner = sample_runner()
+    assert runner.run_one("capital", "London")
+    assert runner.run_one("greeting", "hello")
+    assert runner.run_one("arithmetic", "false")
+    assert !runner.run_one("unknown-case", "whatever")
+    let report = runner.report()
+    assert report.total == 3
+    assert report.passed == 1
+    assert report.failed == 2
+    assert !report.all_passed()
+    let failures = report.failures()
+    assert failures.len() == 2
+    assert failures[0].name == "capital"
+    assert failures[0].actual == "London"
+    assert failures[0].expected == "Paris"
+    assert failures[1].name == "arithmetic"
+}
+
+test "report text contents" {
+    let runner = sample_runner()
+    runner.run_all([
+        ("capital", "Paris"),
+        ("greeting", "hi"),
+        ("arithmetic", "true"),
+    ])
+    let text = runner.report().to_text()
+    assert text.contains("eval report: 2/3 passed (66.7%)")
+    assert text.contains("PASS capital")
+    assert text.contains("FAIL greeting: expected \"hello\", got \"hi\"")
+    assert text.contains("PASS arithmetic")
+}
+
+test "missing output is a failure, rerun replaces" {
+    let runner = sample_runner()
+    runner.run_all([("capital", "Paris")])
+    let first = runner.report()
+    assert first.total == 3
+    assert first.passed == 1
+    assert first.failures()[0].detail == "no output provided"
+
+    // Re-running the missing cases updates, not double-counts.
+    runner.run_one("greeting", "hello")
+    runner.run_one("arithmetic", "true")
+    let second = runner.report()
+    assert second.total == 3
+    assert second.all_passed()
+}
+
+test "custom assertion scoring and empty report" {
+    let runner = Runner.new()
+    let empty = runner.report()
+    assert empty.total == 0
+    assert empty.pass_rate() == 0.0
+    assert !empty.all_passed()
+    assert empty.to_text() == "eval report: 0/0 passed (0.0%)"
+
+    runner.record_assertion("length-check", assert_true("abc".len() == 3, "length"))
+    runner.record_assertion("tone-check", Assertion.fail("too formal"))
+    let report = runner.report()
+    assert report.passed == 1
+    assert report.failed == 1
+    assert report.to_text().contains("FAIL tone-check: too formal")
+}

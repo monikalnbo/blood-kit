@@ -1,0 +1,886 @@
+/// blood_json — a lightweight, dependency-free JSON value model for
+/// Blood (pre-alpha 0.0.21): parse JSON text into a `Value` tree,
+/// walk it with `get` / `at` / `as_*`, build values by hand, and
+/// `stringify` back to JSON text (compact or pretty).
+///
+/// Note: Blood ships an official `std.json` (typed encode/decode via
+/// `@derive(std.Json)`, plus an allocation-free `Cursor`). This package
+/// is the complementary piece `std.json` does not offer: an owned,
+/// dynamically-typed `Value` tree for JSON whose shape you do not know
+/// at compile time. It is a small readable alternative for tools,
+/// config files and teaching, not a replacement for `std.json`.
+/// Zero dependencies: only the standard library is used.
+namespace blood_kit.json
+
+/// Maximum nesting depth `parse` accepts. Deeper input fails with a
+/// `ParseError` instead of overflowing the stack.
+pub const MAX_DEPTH: u64 = 256
+
+/// A JSON value. Objects keep insertion order (`Vec` of pairs, not a
+/// hash map), so `stringify(parse(text))` preserves key order.
+/// Numbers are `f64`: integers above 2^53 lose precision, as in most
+/// dynamically-typed JSON models.
+@derive(Eq)
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(f64)
+    String(str)
+    Array(Vec<Value>)
+    Object(Vec<(str, Value)>)
+}
+
+/// A parse failure: byte offset into the input plus a short reason.
+pub struct ParseError {
+    pub at: u64
+    pub reason: str
+}
+
+// ---------------------------------------------------------------------------
+// Constructors and builders
+// ---------------------------------------------------------------------------
+
+pub fn Value.null() -> Value { Value.Null }
+pub fn Value.from_bool(b: bool) -> Value { Value.Bool(b) }
+pub fn Value.from_f64(n: f64) -> Value { Value.Number(n) }
+pub fn Value.from_i64(n: i64) -> Value { Value.Number(n.to_f64()) }
+pub fn Value.from_str(s: str) -> Value { Value.String(s.clone()) }
+pub fn Value.array() -> Value { Value.Array([]) }
+pub fn Value.object() -> Value { Value.Object([]) }
+pub fn Value.array_of(items: Vec<Value>) -> Value { Value.Array(items.clone()) }
+pub fn Value.object_of(pairs: Vec<(str, Value)>) -> Value { Value.Object(pairs.clone()) }
+
+/// Append `item` to an array value. Returns false (and changes
+/// nothing) when `v` is not an array. Note: this clones the existing
+/// elements (Blood `match` bindings are copies), so building a large
+/// array element-by-element is O(n^2); prefer `Value.array_of`.
+pub fn Value.push(mut v: Value, move item: Value) -> bool {
+    match v {
+        .Array(items) => {
+            let next = items.clone()
+            next.push(move item)
+            v = Value.Array(next)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Set `key` on an object value: an existing key is replaced in place
+/// (its position is kept), a new key is appended. Returns false (and
+/// changes nothing) when `v` is not an object. Like `Value.push`,
+/// this clones the existing pairs; prefer `Value.object_of` for
+/// building large objects.
+pub fn Value.set(mut v: Value, key: str, move item: Value) -> bool {
+    match v {
+        .Object(pairs) => {
+            let next = pairs.clone()
+            let i: u64 = 0
+            while i < next.len() {
+                if next[i].0 == key {
+                    next[i] = (next[i].0.clone(), move item)
+                    v = Value.Object(next)
+                    return true
+                }
+                i += 1
+            }
+            next.push((key.clone(), move item))
+            v = Value.Object(next)
+            true
+        }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accessors. Every accessor returns `Option`: a type mismatch or a
+// missing key/index is `.None`, never a trap.
+// ---------------------------------------------------------------------------
+
+/// The value at `key` in an object (a clone), or `.None`.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object(pairs) => {
+            let i: u64 = 0
+            while i < pairs.len() {
+                if pairs[i].0 == key { return .Some(pairs[i].1.clone()) }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// The element at `index` in an array (a clone), or `.None`.
+pub fn Value.at(v: Value, index: u64) -> Option<Value> {
+    match v {
+        .Array(items) => {
+            if index < items.len() { .Some(items[index].clone()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Number(n) => .Some(n)
+        _ => .None
+    }
+}
+
+/// The number as `i64`, only when it is integral and in range.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Number(n) => {
+            if std.f64.is_finite(n) && n % 1.0 == 0.0 && n >= -9223372036854775808.0 && n < 9223372036854775808.0 {
+                .Some(n.to_i64())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    match v {
+        .Null => true
+        _ => false
+    }
+}
+
+/// `"null"`, `"bool"`, `"number"`, `"string"`, `"array"` or `"object"`.
+pub fn Value.kind_name(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "bool"
+        .Number(_) => "number"
+        .String(_) => "string"
+        .Array(_) => "array"
+        .Object(_) => "object"
+    }
+}
+
+/// Element count for arrays, pair count for objects, `.None` otherwise.
+pub fn Value.len(v: Value) -> Option<u64> {
+    match v {
+        .Array(items) => .Some(items.len())
+        .Object(pairs) => .Some(pairs.len())
+        _ => .None
+    }
+}
+
+/// Object keys in insertion order; empty for non-objects.
+pub fn Value.keys(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object(pairs) => {
+            let i: u64 = 0
+            while i < pairs.len() {
+                out.push(pairs[i].0.clone())
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Parsing: recursive descent over the input bytes (RFC 8259 grammar).
+// ---------------------------------------------------------------------------
+
+priv struct Parser {
+    pub src: str
+    pub pos: u64
+}
+
+priv fn err(at: u64, reason: str) -> ParseError {
+    ParseError { at, reason: reason.clone() }
+}
+
+/// Parse JSON text into a `Value`. Fails with `ParseError` (byte
+/// offset + reason) on any grammar violation, trailing input, or
+/// nesting deeper than `MAX_DEPTH`. Duplicate object keys keep the
+/// last value at the first key's position.
+pub fn parse(text: str) -> Value fails { ParseError } {
+    let p = Parser { src: text.clone(), pos: 0 }
+    let v = p.parse_value(0)?
+    p.skip_ws()
+    if p.pos != p.src.len() {
+        fail err(p.pos, "trailing characters after value")
+    }
+    v
+}
+
+/// `parse` as an `Option`, for callers that do not need the reason.
+pub fn try_parse(text: str) -> Option<Value> {
+    try { .Some(parse(text)?) } catch { ParseError { .. } => .None }
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src.byte(p.pos)) } else { .None }
+}
+
+priv fn Parser.skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, want: u8, what: str) fails { ParseError } {
+    p.skip_ws()
+    match p.peek() {
+        .Some(b) => {
+            if b != want { fail err(p.pos, what) }
+            p.pos += 1
+        }
+        .None => fail err(p.pos, what)
+    }
+}
+
+priv fn Parser.parse_value(mut p: Parser, depth: u64) -> Value fails { ParseError } {
+    if depth > MAX_DEPTH {
+        fail err(p.pos, "nesting deeper than MAX_DEPTH")
+    }
+    p.skip_ws()
+    match p.peek() {
+        .None => fail err(p.pos, "unexpected end of input")
+        .Some(b) => {
+            if b == '{' {
+                p.parse_object(depth)?
+            } else if b == '[' {
+                p.parse_array(depth)?
+            } else if b == '"' {
+                Value.String(p.parse_string()?)
+            } else if b == 't' {
+                p.parse_literal("true", Value.Bool(true))?
+            } else if b == 'f' {
+                p.parse_literal("false", Value.Bool(false))?
+            } else if b == 'n' {
+                p.parse_literal("null", Value.Null)?
+            } else if b == '-' || (b >= '0' && b <= '9') {
+                p.parse_number()?
+            } else {
+                fail err(p.pos, "unexpected character")
+            }
+        }
+    }
+}
+
+priv fn Parser.parse_literal(mut p: Parser, word: str, move value: Value) -> Value fails { ParseError } {
+    if p.src[p.pos..p.src.len()].starts_with(word) {
+        p.pos += word.len()
+        value
+    } else {
+        fail err(p.pos, "invalid literal")
+    }
+}
+
+priv fn Parser.parse_array(mut p: Parser, depth: u64) -> Value fails { ParseError } {
+    p.pos += 1
+    let items: Vec<Value> = []
+    p.skip_ws()
+    match p.peek() {
+        .Some(b) => {
+            if b == ']' {
+                p.pos += 1
+                return Value.Array(items)
+            }
+        }
+        .None => fail err(p.pos, "unterminated array")
+    }
+    while true {
+        items.push(p.parse_value(depth + 1)?)
+        p.skip_ws()
+        match p.peek() {
+            .Some(b) => {
+                if b == ',' {
+                    p.pos += 1
+                } else if b == ']' {
+                    p.pos += 1
+                    return Value.Array(items)
+                } else {
+                    fail err(p.pos, "expected ',' or ']' in array")
+                }
+            }
+            .None => fail err(p.pos, "unterminated array")
+        }
+    }
+    Value.Array(items)
+}
+
+priv fn Parser.parse_object(mut p: Parser, depth: u64) -> Value fails { ParseError } {
+    p.pos += 1
+    let pairs: Vec<(str, Value)> = []
+    p.skip_ws()
+    match p.peek() {
+        .Some(b) => {
+            if b == '}' {
+                p.pos += 1
+                return Value.Object(pairs)
+            }
+        }
+        .None => fail err(p.pos, "unterminated object")
+    }
+    while true {
+        p.skip_ws()
+        match p.peek() {
+            .Some(b) => {
+                if b != '"' { fail err(p.pos, "object key must be a string") }
+            }
+            .None => fail err(p.pos, "unterminated object")
+        }
+        let key = p.parse_string()?
+        p.expect(':', "expected ':' after object key")?
+        let value = p.parse_value(depth + 1)?
+        set_pair(mut pairs, key, move value)
+        p.skip_ws()
+        match p.peek() {
+            .Some(b) => {
+                if b == ',' {
+                    p.pos += 1
+                } else if b == '}' {
+                    p.pos += 1
+                    return Value.Object(pairs)
+                } else {
+                    fail err(p.pos, "expected ',' or '}' in object")
+                }
+            }
+            .None => fail err(p.pos, "unterminated object")
+        }
+    }
+    Value.Object(pairs)
+}
+
+/// Insert into an object under construction: replace in place when
+/// the key already exists (last value wins, first position kept).
+priv fn set_pair(mut pairs: Vec<(str, Value)>, key: str, move value: Value) {
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (pairs[i].0.clone(), move value)
+            return
+        }
+        i += 1
+    }
+    pairs.push((key.clone(), move value))
+}
+
+/// Parse a string starting at the opening quote. Handles every JSON
+/// escape, including `\uXXXX` with surrogate pairs; unescaped control
+/// characters and lone surrogates are errors.
+priv fn Parser.parse_string(mut p: Parser) -> str fails { ParseError } {
+    p.pos += 1
+    let bytes: Vec<u8> = []
+    while true {
+        match p.peek() {
+            .None => fail err(p.pos, "unterminated string")
+            .Some(b) => {
+                if b == '"' {
+                    p.pos += 1
+                    let s = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail err(p.pos, "invalid UTF-8 in string") }
+                    return s
+                } else if b == '\\' {
+                    p.pos += 1
+                    p.parse_escape(mut bytes)?
+                } else if b < 0x20 {
+                    fail err(p.pos, "unescaped control character in string")
+                } else {
+                    bytes.push(b)
+                    p.pos += 1
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn Parser.parse_escape(mut p: Parser, mut bytes: Vec<u8>) fails { ParseError } {
+    match p.peek() {
+        .None => fail err(p.pos, "unterminated escape")
+        .Some(b) => {
+            p.pos += 1
+            if b == '"' {
+                bytes.push('"')
+            } else if b == '\\' {
+                bytes.push('\\')
+            } else if b == '/' {
+                bytes.push('/')
+            } else if b == 'b' {
+                bytes.push(0x08)
+            } else if b == 'f' {
+                bytes.push(0x0c)
+            } else if b == 'n' {
+                bytes.push('\n')
+            } else if b == 'r' {
+                bytes.push('\r')
+            } else if b == 't' {
+                bytes.push('\t')
+            } else if b == 'u' {
+                let cp = p.parse_unicode_escape()?
+                push_utf8(mut bytes, cp)
+            } else {
+                fail err(p.pos - 1, "invalid escape")
+            }
+        }
+    }
+}
+
+/// Read `\uXXXX` (the `u` is already consumed), joining a surrogate
+/// pair into one code point.
+priv fn Parser.parse_unicode_escape(mut p: Parser) -> u64 fails { ParseError } {
+    let first = p.parse_hex4()?
+    if first >= 0xd800 && first <= 0xdbff {
+        if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '\\' && p.src.byte(p.pos + 1) == 'u' {
+            p.pos += 2
+            let second = p.parse_hex4()?
+            if second >= 0xdc00 && second <= 0xdfff {
+                return 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+            }
+            fail err(p.pos, "high surrogate not followed by low surrogate")
+        }
+        fail err(p.pos, "lone high surrogate in string escape")
+    }
+    if first >= 0xdc00 && first <= 0xdfff {
+        fail err(p.pos, "lone low surrogate in string escape")
+    }
+    first
+}
+
+priv fn Parser.parse_hex4(mut p: Parser) -> u64 fails { ParseError } {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        match p.peek() {
+            .None => fail err(p.pos, "truncated \\u escape")
+            .Some(b) => {
+                let digit: u64 = if b >= '0' && b <= '9' {
+                    (b - '0').to_u64()
+                } else if b >= 'a' && b <= 'f' {
+                    (b - 'a').to_u64() + 10
+                } else if b >= 'A' && b <= 'F' {
+                    (b - 'A').to_u64() + 10
+                } else {
+                    fail err(p.pos, "invalid hex digit in \\u escape")
+                }
+                value = value * 16 + digit
+                p.pos += 1
+            }
+        }
+        i += 1
+    }
+    value
+}
+
+priv fn push_utf8(mut bytes: Vec<u8>, cp: u64) {
+    if cp < 0x80 {
+        bytes.push(cp.to_u8())
+    } else if cp < 0x800 {
+        bytes.push((0xc0 | (cp >> 6)).to_u8())
+        bytes.push((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        bytes.push((0xe0 | (cp >> 12)).to_u8())
+        bytes.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        bytes.push((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        bytes.push((0xf0 | (cp >> 18)).to_u8())
+        bytes.push((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        bytes.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        bytes.push((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+/// Validate the RFC 8259 number grammar by hand, then let
+/// `std.num.parse_f64` do the correctly-rounded conversion.
+priv fn Parser.parse_number(mut p: Parser) -> Value fails { ParseError } {
+    let start = p.pos
+    match p.peek() {
+        .Some(b) => {
+            if b == '-' { p.pos += 1 }
+        }
+        .None => {}
+    }
+    match p.peek() {
+        .Some(b) => {
+            if b == '0' {
+                p.pos += 1
+            } else if b >= '1' && b <= '9' {
+                p.skip_digits()
+            } else {
+                fail err(p.pos, "invalid number")
+            }
+        }
+        .None => fail err(p.pos, "invalid number")
+    }
+    match p.peek() {
+        .Some(b) => {
+            if b == '.' {
+                p.pos += 1
+                match p.peek() {
+                    .Some(d) => {
+                        if d < '0' || d > '9' { fail err(p.pos, "digit required after decimal point") }
+                    }
+                    .None => fail err(p.pos, "digit required after decimal point")
+                }
+                p.skip_digits()
+            }
+        }
+        .None => {}
+    }
+    match p.peek() {
+        .Some(b) => {
+            if b == 'e' || b == 'E' {
+                p.pos += 1
+                match p.peek() {
+                    .Some(s) => {
+                        if s == '+' || s == '-' { p.pos += 1 }
+                    }
+                    .None => {}
+                }
+                match p.peek() {
+                    .Some(d) => {
+                        if d < '0' || d > '9' { fail err(p.pos, "digit required in exponent") }
+                    }
+                    .None => fail err(p.pos, "digit required in exponent")
+                }
+                p.skip_digits()
+            }
+        }
+        .None => {}
+    }
+    let text = p.src[start..p.pos].clone()
+    let n = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail err(start, "invalid number") }
+    Value.Number(n)
+}
+
+priv fn Parser.skip_digits(mut p: Parser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b >= '0' && b <= '9' {
+            p.pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stringifying
+// ---------------------------------------------------------------------------
+
+/// Serialize compactly: no insignificant whitespace. Non-finite
+/// numbers (NaN, infinities) become `null`, matching `JSON.stringify`.
+pub fn stringify(v: Value) -> str {
+    let out = ""
+    write_value(v, mut out, false, 0)
+    out
+}
+
+/// Serialize with two-space indentation, one element per line.
+pub fn stringify_pretty(v: Value) -> str {
+    let out = ""
+    write_value(v, mut out, true, 0)
+    out
+}
+
+priv fn write_indent(mut out: str, depth: u64) {
+    let i: u64 = 0
+    while i < depth * 2 {
+        out.push(" ")
+        i += 1
+    }
+}
+
+priv fn write_value(v: Value, mut out: str, pretty: bool, depth: u64) {
+    match v {
+        .Null => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Number(n) => out.push(format_number(n))
+        .String(s) => write_string(s, mut out)
+        .Array(items) => {
+            if items.len() == 0 {
+                out.push("[]")
+                return
+            }
+            out.push("[")
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { out.push(",") }
+                if pretty {
+                    out.push("\n")
+                    write_indent(mut out, depth + 1)
+                }
+                write_value(items[i], mut out, pretty, depth + 1)
+                i += 1
+            }
+            if pretty {
+                out.push("\n")
+                write_indent(mut out, depth)
+            }
+            out.push("]")
+        }
+        .Object(pairs) => {
+            if pairs.len() == 0 {
+                out.push("{}")
+                return
+            }
+            out.push("{")
+            let i: u64 = 0
+            while i < pairs.len() {
+                if i > 0 { out.push(",") }
+                if pretty {
+                    out.push("\n")
+                    write_indent(mut out, depth + 1)
+                }
+                write_string(pairs[i].0, mut out)
+                out.push(if pretty { ": " } else { ":" })
+                write_value(pairs[i].1, mut out, pretty, depth + 1)
+                i += 1
+            }
+            if pretty {
+                out.push("\n")
+                write_indent(mut out, depth)
+            }
+            out.push("}")
+        }
+    }
+}
+
+priv fn format_number(n: f64) -> str {
+    if !std.f64.is_finite(n) {
+        "null"
+    } else if n % 1.0 == 0.0 && n > -9007199254740992.0 && n < 9007199254740992.0 {
+        "${n.to_i64()}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Write `s` as a quoted, escaped JSON string. Raw segments between
+/// escapes are copied as slices, so multi-byte UTF-8 passes through
+/// untouched (escapes only occur at ASCII bytes, i.e. char boundaries).
+priv fn write_string(s: str, mut out: str) {
+    out.push("\"")
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let esc = escape_of(b)
+        if esc.len() > 0 {
+            if i > seg { out.push(s[seg..i].clone()) }
+            out.push(esc)
+            seg = i + 1
+        }
+        i += 1
+    }
+    if s.len() > seg { out.push(s[seg..s.len()].clone()) }
+    out.push("\"")
+}
+
+priv fn escape_of(b: u8) -> str {
+    if b == '"' {
+        "\\\""
+    } else if b == '\\' {
+        "\\\\"
+    } else if b == '\n' {
+        "\\n"
+    } else if b == '\r' {
+        "\\r"
+    } else if b == '\t' {
+        "\\t"
+    } else if b == 0x08 {
+        "\\b"
+    } else if b == 0x0c {
+        "\\f"
+    } else if b < 0x20 {
+        "\\u00${hex_digit((b >> 4).to_u64())}${hex_digit((b & 0x0f).to_u64())}"
+    } else {
+        ""
+    }
+}
+
+priv fn hex_digit(n: u64) -> str {
+    match n {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn must_parse(text: str) -> Value {
+    try_parse(text) ?? Value.Null
+}
+
+test "scalars" {
+    assert must_parse("null").is_null()
+    assert must_parse("true").as_bool() == .Some(true)
+    assert must_parse("false").as_bool() == .Some(false)
+    assert must_parse("42").as_f64() == .Some(42.0)
+    assert must_parse("-17").as_i64() == .Some(-17)
+    assert must_parse("3.14").as_f64() == .Some(3.14)
+    assert must_parse("\"hello\"").as_str() == .Some("hello")
+    assert must_parse("  [ 1 , 2 ]  ").len() == .Some(2)
+    assert stringify(must_parse("null")) == "null"
+    assert stringify(must_parse("true")) == "true"
+}
+
+test "numbers" {
+    assert must_parse("1e3").as_f64() == .Some(1000.0)
+    assert must_parse("-2.5e-2").as_f64() == .Some(-0.025)
+    assert must_parse("0").as_i64() == .Some(0)
+    assert must_parse("123456789").as_i64() == .Some(123456789)
+    assert stringify(Value.from_f64(42.0)) == "42"
+    assert stringify(Value.from_f64(-0.5)) == "-0.5"
+    assert stringify(Value.from_i64(-7)) == "-7"
+    assert stringify(must_parse("1.50")) == "1.5"
+    assert Value.from_f64(2.5).as_i64() == .None
+    assert stringify(must_parse("-0")) == "0"
+    assert try_parse("1e999").is_some()
+    assert stringify(must_parse("1e999")) == "null"
+}
+
+test "nested access" {
+    let doc = must_parse("{\"name\":\"lnbo\",\"tags\":[\"blood\",\"json\"],\"meta\":{\"stars\":3,\"ok\":true},\"note\":null}")
+    assert (doc.get("name") ?? Value.Null).as_str() == .Some("lnbo")
+    assert ((doc.get("tags") ?? Value.Null).at(1) ?? Value.Null).as_str() == .Some("json")
+    assert ((doc.get("meta") ?? Value.Null).get("stars") ?? Value.Null).as_i64() == .Some(3)
+    assert ((doc.get("meta") ?? Value.Null).get("ok") ?? Value.Null).as_bool() == .Some(true)
+    assert (doc.get("note") ?? Value.from_i64(0)).is_null()
+    assert doc.get("missing") == .None
+    assert (doc.get("tags") ?? Value.Null).at(9) == .None
+    assert doc.at(0) == .None
+    assert (doc.get("name") ?? Value.Null).as_f64() == .None
+    assert doc.keys() == ["name", "tags", "meta", "note"]
+    assert doc.len() == .Some(4)
+    assert doc.kind_name() == "object"
+    assert must_parse("[1]").kind_name() == "array"
+    assert must_parse("\"x\"").len() == .None
+}
+
+test "round trip preserves order and shape" {
+    let text = "{\"b\":[1,2.5,\"three\",true,null,{\"x\":[]}],\"a\":{}}"
+    let v = must_parse(text)
+    assert stringify(v) == text
+    assert must_parse(stringify(v)) == v
+    let dup = must_parse("{\"a\":1,\"b\":2,\"a\":3}")
+    assert stringify(dup) == "{\"a\":3,\"b\":2}"
+}
+
+test "string escapes" {
+    let v = must_parse("\"a\\\"b\\\\c\\/d\\ne\\tf\\u0041\"")
+    assert v.as_str() == .Some("a\"b\\c/d\ne\tfA")
+    assert stringify(v) == "\"a\\\"b\\\\c/d\\ne\\tfA\""
+    let emoji = must_parse("\"\\ud83d\\ude00\"")
+    assert emoji.as_str() == .Some("😀")
+    assert stringify(emoji) == "\"😀\""
+    let ctrl = must_parse("\"a\\u0001b\\u001f\"")
+    assert stringify(ctrl) == "\"a\\u0001b\\u001f\""
+    let uni = Value.from_str("héllo 世界")
+    assert stringify(uni) == "\"héllo 世界\""
+    assert must_parse(stringify(uni)) == uni
+}
+
+test "builders" {
+    let doc = Value.object()
+    assert doc.set("name", Value.from_str("blood_json"))
+    assert doc.set("version", Value.from_i64(1))
+    assert doc.set("name", Value.from_str("renamed"))
+    let tags = Value.array()
+    assert tags.push(Value.from_str("json"))
+    assert tags.push(Value.from_bool(true))
+    assert doc.set("tags", tags)
+    assert stringify(doc) == "{\"name\":\"renamed\",\"version\":1,\"tags\":[\"json\",true]}"
+    let num = Value.from_i64(1)
+    assert !num.set("x", Value.Null)
+    assert !doc.push(Value.Null)
+    assert Value.array_of([Value.Null]).len() == .Some(1)
+}
+
+test "pretty printing" {
+    let v = must_parse("{\"a\":[1,{\"b\":2}],\"c\":[]}")
+    assert stringify_pretty(v) == "{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    }\n  ],\n  \"c\": []\n}"
+    assert stringify_pretty(must_parse("[]")) == "[]"
+    assert stringify_pretty(must_parse("{}")) == "{}"
+    assert must_parse(stringify_pretty(v)) == v
+}
+
+test "invalid input is rejected" {
+    let bad: Vec<str> = ["", "{", "[1,]", "{'a':1}", "01", "1.", ".5", "+1", "tru", "nul", "\"unterminated", "\"bad\\x\"", "[1 2]", "{\"a\" 1}", "{\"a\":}", "1 2", "[1,2", "{\"a\":1", "-", "1e", "1e+", "\"\\ud83d x\"", "\"\\udc00\"", "\"\\u00zz\"", "NaN", "Infinity", "[,]", "{,}"]
+    let i: u64 = 0
+    while i < bad.len() {
+        assert try_parse(bad[i]).is_none()
+        i += 1
+    }
+    assert try_parse("\"a\nb\"").is_none()
+}
+
+test "parse error carries offset and reason" {
+    let caught = try {
+        parse("[1, x]")?
+        "no error"
+    } catch {
+        ParseError { at, reason } => "${at}:${reason}"
+    }
+    assert caught == "4:unexpected character"
+}
+
+test "depth limit" {
+    let deep = ""
+    let i: u64 = 0
+    while i < 100 {
+        deep.push("[")
+        i += 1
+    }
+    deep.push("1")
+    i = 0
+    while i < 100 {
+        deep.push("]")
+        i += 1
+    }
+    assert try_parse(deep).is_some()
+    let too_deep = ""
+    i = 0
+    while i < MAX_DEPTH + 10 {
+        too_deep.push("[")
+        i += 1
+    }
+    assert try_parse(too_deep).is_none()
+}

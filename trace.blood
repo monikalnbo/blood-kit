@@ -1,0 +1,462 @@
+/// blood_trace — minimal in-process tracing for Blood (pre-alpha 0.0.21).
+///
+/// A `Tracer` records named spans with parent/child nesting, string
+/// attributes, and a final status, then exports them as one JSON object
+/// or a plain-text tree. It is the small, readable piece an agent or a
+/// tool needs to answer "what ran, inside what, for how long, and did it
+/// fail" — no exporter daemon, no sampling, no network.
+///
+/// Time comes from the host clock service: `std.sys.Clock.wall()` is
+/// nanosecond-resolution wall time, so `now_ms()` truncates it to
+/// milliseconds and `start_span` / `end_span` stamp spans with it.
+/// Wall time can jump if the host clock is adjusted; durations are
+/// therefore "about right", not monotonic measurements. For tests and
+/// replay, `start_span_at` / `end_span_at` take an explicit millisecond
+/// timestamp (a logical clock) and need no service at all.
+///
+/// Zero dependencies: only core language + `std.sys.Clock`.
+namespace blood_kit.trace
+
+/// How a span ended. `Unset` while the span is still open (or if the
+/// caller never ended it).
+@derive(Copy, Eq)
+pub enum Status {
+    Unset
+    Ok
+    Error
+}
+
+/// `"unset"` / `"ok"` / `"error"` — the spelling used in JSON and trees.
+pub fn Status.name(status: Status) -> str {
+    match status {
+        .Unset => "unset",
+        .Ok => "ok",
+        .Error => "error",
+    }
+}
+
+/// One timed unit of work. `id` is unique within its tracer (from 1);
+/// `parent_id` is 0 for a root span. `end_ms` is -1 while open.
+/// Timestamps are milliseconds (see the module note on wall time).
+pub struct Span {
+    pub id: u64
+    pub parent_id: u64
+    pub name: str
+    pub start_ms: i64
+    pub end_ms: i64
+    pub status: Status
+    pub attributes: Vec<(str, str)>
+}
+
+/// True once `end_span` / `end_span_at` has closed the span.
+pub fn Span.is_finished(span: Span) -> bool { span.end_ms >= 0 }
+
+/// `end_ms - start_ms`, or -1 while the span is still open. Can be
+/// negative only if the wall clock jumped backwards mid-span.
+pub fn Span.duration_ms(span: Span) -> i64 {
+    if span.end_ms < 0 { -1 } else { span.end_ms - span.start_ms }
+}
+
+/// Current wall time in milliseconds since the Unix epoch, from
+/// `std.sys.Clock.wall()` (nanoseconds truncated to milliseconds).
+/// In tests, `provide { std.sys.Clock.Test }` makes it deterministic.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+/// Records the spans of one trace. Spans nest by a stack: a span started
+/// while another is open becomes its child. Ending spans out of order
+/// is allowed; the stack simply forgets the ended span.
+pub struct Tracer {
+    priv trace_id: str
+    priv spans: Vec<Span>
+    priv open: Vec<u64>
+    priv next_id: u64
+}
+
+/// A tracer for one trace. `trace_id` is caller-chosen (a run id, a
+/// request id, ...) and is copied verbatim into the JSON export.
+pub fn Tracer.new(trace_id: str) -> Tracer {
+    let spans: Vec<Span> = []
+    let open: Vec<u64> = []
+    Tracer { trace_id: trace_id.clone(), spans, open, next_id: 1 }
+}
+
+pub fn Tracer.trace_id(tracer: Tracer) -> str { tracer.trace_id.clone() }
+pub fn Tracer.span_count(tracer: Tracer) -> u64 { tracer.spans.len() }
+pub fn Tracer.open_count(tracer: Tracer) -> u64 { tracer.open.len() }
+
+priv fn clone_span(span: Span) -> Span {
+    Span {
+        id: span.id,
+        parent_id: span.parent_id,
+        name: span.name.clone(),
+        start_ms: span.start_ms,
+        end_ms: span.end_ms,
+        status: span.status,
+        attributes: span.attributes.clone(),
+    }
+}
+
+/// The span at creation-order `index` (a clone), or `.None`.
+pub fn Tracer.span_at(tracer: Tracer, index: u64) -> Option<Span> {
+    if index < tracer.spans.len() {
+        .Some(clone_span(tracer.spans[index]))
+    } else {
+        .None
+    }
+}
+
+priv fn index_of(tracer: Tracer, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < tracer.spans.len() {
+        if tracer.spans[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The span with this `id` (a clone), or `.None`.
+pub fn Tracer.span(tracer: Tracer, id: u64) -> Option<Span> {
+    let idx = index_of(tracer, id)
+    if idx is .Some(i) { .Some(clone_span(tracer.spans[i])) } else { .None }
+}
+
+/// Start a span at an explicit millisecond timestamp and return its id.
+/// The parent is the most recently started still-open span, if any.
+/// This is the deterministic core; `start_span` stamps it with `now_ms()`.
+pub fn Tracer.start_span_at(mut tracer: Tracer, name: str, at_ms: i64) -> u64 {
+    let parent_id = if tracer.open.is_empty() {
+        0
+    } else {
+        tracer.open[tracer.open.len() - 1]
+    }
+    let id = tracer.next_id
+    tracer.next_id += 1
+    let attributes: Vec<(str, str)> = []
+    tracer.spans.push(Span {
+        id,
+        parent_id,
+        name: name.clone(),
+        start_ms: at_ms,
+        end_ms: -1,
+        status: Status.Unset,
+        attributes,
+    })
+    tracer.open.push(id)
+    id
+}
+
+/// Start a span stamped with the host wall clock. See `start_span_at`.
+pub fn Tracer.start_span(mut tracer: Tracer, name: str) -> u64
+    needs { std.sys.Clock }
+{
+    tracer.start_span_at(name, now_ms())
+}
+
+/// End a span at an explicit millisecond timestamp with a final status.
+/// Returns false (and changes nothing) for an unknown id or a span that
+/// already ended, so double-ending in cleanup paths is harmless.
+pub fn Tracer.end_span_at(
+    mut tracer: Tracer, id: u64, status: Status, at_ms: i64,
+) -> bool {
+    let idx = index_of(tracer, id)
+    if idx is .None { return false }
+    let i = idx ?? 0
+    if tracer.spans[i].end_ms >= 0 { return false }
+    let span = clone_span(tracer.spans[i])
+    span.end_ms = at_ms
+    span.status = status
+    tracer.spans[i] = span
+    let still_open: Vec<u64> = []
+    let j: u64 = 0
+    while j < tracer.open.len() {
+        if tracer.open[j] != id { still_open.push(tracer.open[j]) }
+        j += 1
+    }
+    tracer.open = still_open
+    true
+}
+
+/// End a span stamped with the host wall clock. See `end_span_at`.
+pub fn Tracer.end_span(mut tracer: Tracer, id: u64, status: Status) -> bool
+    needs { std.sys.Clock }
+{
+    tracer.end_span_at(id, status, now_ms())
+}
+
+/// Set a string attribute on a span (open or finished). An existing key
+/// is replaced in place, keeping attribute order stable. Returns false
+/// for an unknown span id.
+pub fn Tracer.set_attribute(
+    mut tracer: Tracer, id: u64, key: str, value: str,
+) -> bool {
+    let idx = index_of(tracer, id)
+    if idx is .None { return false }
+    let i = idx ?? 0
+    let span = clone_span(tracer.spans[i])
+    let j: u64 = 0
+    while j < span.attributes.len() {
+        if span.attributes[j].0 == key {
+            span.attributes[j] = (key.clone(), value.clone())
+            tracer.spans[i] = span
+            return true
+        }
+        j += 1
+    }
+    span.attributes.push((key.clone(), value.clone()))
+    tracer.spans[i] = span
+    true
+}
+
+// ---------------------------------------------------------------------------
+// JSON export
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit(d: u64) -> str {
+    let digits = "0123456789abcdef"
+    digits[d..d + 1].clone()
+}
+
+/// Append `s` as a quoted, escaped JSON string. Escapes only occur at
+/// ASCII bytes, so multi-byte UTF-8 is copied through in segments.
+priv fn write_json_string(s: str, mut out: str) {
+    out.push("\"")
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let esc = if b == '"' {
+            "\\\""
+        } else if b == '\\' {
+            "\\\\"
+        } else if b == '\n' {
+            "\\n"
+        } else if b == '\r' {
+            "\\r"
+        } else if b == '\t' {
+            "\\t"
+        } else if b < 0x20 {
+            "\\u00${hex_digit((b >> 4).to_u64())}${hex_digit((b & 0x0f).to_u64())}"
+        } else {
+            ""
+        }
+        if esc.len() > 0 {
+            if i > seg { out.push(s[seg..i].clone()) }
+            out.push(esc)
+            seg = i + 1
+        }
+        i += 1
+    }
+    if s.len() > seg { out.push(s[seg..s.len()].clone()) }
+    out.push("\"")
+}
+
+/// Export the whole trace as one compact JSON object:
+///
+/// `{"trace_id":"...","spans":[{"id":1,"parent_id":0,"name":"...",
+/// "start_ms":...,"end_ms":...,"duration_ms":...,"status":"ok",
+/// "attributes":{"k":"v"}}]}`
+///
+/// Spans are in creation order. An open span exports `end_ms` and
+/// `duration_ms` as -1 and status `"unset"`.
+pub fn Tracer.to_json(tracer: Tracer) -> str {
+    let out = "{\"trace_id\":"
+    write_json_string(tracer.trace_id, mut out)
+    out.push(",\"spans\":[")
+    let i: u64 = 0
+    while i < tracer.spans.len() {
+        if i > 0 { out.push(",") }
+        let span = tracer.spans[i]
+        out.push("{\"id\":${span.id},\"parent_id\":${span.parent_id},\"name\":")
+        write_json_string(span.name, mut out)
+        out.push(",\"start_ms\":${span.start_ms},\"end_ms\":${span.end_ms}")
+        out.push(",\"duration_ms\":${span.duration_ms()},\"status\":")
+        write_json_string(span.status.name(), mut out)
+        out.push(",\"attributes\":{")
+        let j: u64 = 0
+        while j < span.attributes.len() {
+            if j > 0 { out.push(",") }
+            write_json_string(span.attributes[j].0, mut out)
+            out.push(":")
+            write_json_string(span.attributes[j].1, mut out)
+            j += 1
+        }
+        out.push("}}")
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Text tree
+// ---------------------------------------------------------------------------
+
+priv fn write_children(
+    tracer: Tracer, parent_id: u64, depth: u64, mut out: str,
+) {
+    let i: u64 = 0
+    while i < tracer.spans.len() {
+        let span = tracer.spans[i]
+        if span.parent_id == parent_id {
+            let d: u64 = 0
+            while d < depth {
+                out.push("  ")
+                d += 1
+            }
+            if span.is_finished() {
+                out.push("- ${span.name} [${span.status.name()}] ${span.duration_ms()}ms\n")
+            } else {
+                out.push("- ${span.name} [open]\n")
+            }
+            write_children(tracer, span.id, depth + 1, mut out)
+        }
+        i += 1
+    }
+}
+
+/// The trace as an indented text tree, roots first, children under their
+/// parent in creation order, one line per span:
+///
+/// ```text
+/// - agent.run [ok] 120ms
+///   - llm.call [ok] 80ms
+///   - tool.call [error] 5ms
+/// ```
+///
+/// An unfinished span shows `[open]` instead of status and duration.
+pub fn Tracer.tree(tracer: Tracer) -> str {
+    let out = ""
+    write_children(tracer, 0, 0, mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "nested spans keep parent links and durations" {
+    let tracer = Tracer.new("run-1")
+    let root = tracer.start_span_at("agent.run", 1000)
+    let llm = tracer.start_span_at("llm.call", 1010)
+    assert tracer.end_span_at(llm, Status.Ok, 1090)
+    let tool = tracer.start_span_at("tool.call", 1100)
+    assert tracer.end_span_at(tool, Status.Error, 1105)
+    assert tracer.end_span_at(root, Status.Ok, 1120)
+
+    assert tracer.span_count() == 3
+    assert tracer.open_count() == 0
+    let root_span = tracer.span(root) ?? return
+    let llm_span = tracer.span(llm) ?? return
+    let tool_span = tracer.span(tool) ?? return
+    assert root_span.parent_id == 0
+    assert llm_span.parent_id == root
+    assert tool_span.parent_id == root
+    assert root_span.duration_ms() == 120
+    assert llm_span.duration_ms() == 80
+    assert tool_span.duration_ms() == 5
+    assert tool_span.status == Status.Error
+    assert root_span.is_finished()
+}
+
+test "attributes set, replace, and reject unknown spans" {
+    let tracer = Tracer.new("run-2")
+    let id = tracer.start_span_at("llm.call", 0)
+    assert tracer.set_attribute(id, "model", "demo-1")
+    assert tracer.set_attribute(id, "tokens", "42")
+    assert tracer.set_attribute(id, "tokens", "43")
+    assert !tracer.set_attribute(999, "k", "v")
+    let span = tracer.span(id) ?? return
+    assert span.attributes.len() == 2
+    assert span.attributes[0].0 == "model" && span.attributes[0].1 == "demo-1"
+    assert span.attributes[1].0 == "tokens" && span.attributes[1].1 == "43"
+    assert tracer.end_span_at(id, Status.Ok, 10)
+    assert tracer.set_attribute(id, "late", "yes")
+    assert (tracer.span(id) ?? return).attributes.len() == 3
+}
+
+test "ending twice or ending an unknown span is a no-op" {
+    let tracer = Tracer.new("run-3")
+    let id = tracer.start_span_at("step", 100)
+    assert tracer.end_span_at(id, Status.Ok, 130)
+    assert !tracer.end_span_at(id, Status.Error, 999)
+    assert !tracer.end_span_at(999, Status.Ok, 999)
+    let span = tracer.span(id) ?? return
+    assert span.end_ms == 130 && span.status == Status.Ok
+    assert span.duration_ms() == 30
+}
+
+test "out-of-order end still nests later spans correctly" {
+    let tracer = Tracer.new("run-4")
+    let root = tracer.start_span_at("root", 0)
+    let child = tracer.start_span_at("child", 10)
+    assert tracer.end_span_at(root, Status.Ok, 20)
+    let sibling = tracer.start_span_at("sibling", 30)
+    assert (tracer.span(sibling) ?? return).parent_id == child
+    assert tracer.end_span_at(sibling, Status.Ok, 40)
+    assert tracer.end_span_at(child, Status.Ok, 50)
+    assert tracer.open_count() == 0
+}
+
+test "json export carries trace id, spans, and attributes" {
+    let tracer = Tracer.new("run-\"quoted\"")
+    let root = tracer.start_span_at("agent.run", 1000)
+    let llm = tracer.start_span_at("llm.call", 1010)
+    assert tracer.set_attribute(llm, "model", "demo-1")
+    assert tracer.end_span_at(llm, Status.Ok, 1090)
+    assert tracer.end_span_at(root, Status.Ok, 1120)
+    let json = tracer.to_json()
+    assert json.contains("\"trace_id\":\"run-\\\"quoted\\\"\"")
+    assert json.contains("\"spans\":[")
+    assert json.contains("\"name\":\"agent.run\"")
+    assert json.contains("\"name\":\"llm.call\"")
+    assert json.contains("\"parent_id\":${root}")
+    assert json.contains("\"start_ms\":1010")
+    assert json.contains("\"end_ms\":1090")
+    assert json.contains("\"duration_ms\":80")
+    assert json.contains("\"status\":\"ok\"")
+    assert json.contains("\"attributes\":{\"model\":\"demo-1\"}")
+}
+
+test "open span exports as unset with -1 end and duration" {
+    let tracer = Tracer.new("run-5")
+    let id = tracer.start_span_at("still.running", 500)
+    let span = tracer.span(id) ?? return
+    assert !span.is_finished()
+    assert span.duration_ms() == -1
+    assert span.status == Status.Unset
+    let json = tracer.to_json()
+    assert json.contains("\"end_ms\":-1")
+    assert json.contains("\"duration_ms\":-1")
+    assert json.contains("\"status\":\"unset\"")
+    assert tracer.tree() == "- still.running [open]\n"
+}
+
+test "tree prints nesting, status, and duration" {
+    let tracer = Tracer.new("run-6")
+    let root = tracer.start_span_at("agent.run", 1000)
+    let llm = tracer.start_span_at("llm.call", 1010)
+    assert tracer.end_span_at(llm, Status.Ok, 1090)
+    let tool = tracer.start_span_at("tool.call", 1100)
+    assert tracer.end_span_at(tool, Status.Error, 1105)
+    assert tracer.end_span_at(root, Status.Ok, 1120)
+    assert tracer.tree()
+        == "- agent.run [ok] 120ms\n  - llm.call [ok] 80ms\n  - tool.call [error] 5ms\n"
+}
+
+test "wall clock spans under the test clock" {
+    provide { std.sys.Clock.Test } {
+        assert now_ms() == 0
+        let tracer = Tracer.new("run-7")
+        let root = tracer.start_span("agent.run")
+        std.sys.Clock.Test.advance(std.time.millis(120))
+        let llm = tracer.start_span("llm.call")
+        std.sys.Clock.Test.advance(std.time.millis(80))
+        assert tracer.end_span(llm, Status.Ok)
+        assert tracer.end_span(root, Status.Ok)
+        assert (tracer.span(llm) ?? return).duration_ms() == 80
+        assert (tracer.span(root) ?? return).duration_ms() == 200
+        assert now_ms() == 200
+    }
+}

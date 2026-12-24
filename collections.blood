@@ -1,0 +1,510 @@
+/// blood_collections — common data structures Blood's std does not ship
+/// (pre-alpha 0.0.21), zero dependencies.
+///
+/// std already provides `Vec`, `Map`, `Set`, `BTreeMap`/`BTreeSet`,
+/// `BitSet` and `std.BinaryHeap`; this package adds the everyday
+/// structures around them: `Stack`, `Queue`, a min-first
+/// `PriorityQueue`, a fixed-capacity `RingBuffer`, and `UnionFind`.
+///
+/// Conventions follow std: `new`/`len`/`is_empty`/`clear`, mutating
+/// methods take a `mut` receiver, and removal from an empty structure
+/// returns `.None` instead of failing. `peek`/`dequeue`-style reads
+/// clone an element out and require `T: std.Clone` (so `str` works);
+/// `Stack.pop` moves the element out and needs no bound.
+namespace blood_kit.collections
+
+// ---------------------------------------------------------------- Stack
+
+/// Last-in, first-out stack backed by a `Vec`.
+pub struct Stack<T> {
+    priv items: Vec<T>
+}
+
+pub fn Stack.new<T>() -> Stack<T> {
+    let items: Vec<T> = []
+    Stack { items }
+}
+
+pub fn Stack.push<T>(mut s: Stack<T>, move x: T) {
+    s.items.push(move x)
+}
+
+/// Remove and return the top element, or `.None` when empty.
+pub fn Stack.pop<T>(mut s: Stack<T>) -> Option<T> {
+    if s.items.is_empty() { return .None }
+    let v = try { s.items.pop()? } catch { std.NotFound {} => return .None }
+    .Some(v)
+}
+
+/// Clone of the top element without removing it, or `.None` when empty.
+pub fn Stack.peek<T: std.Clone>(s: Stack<T>) -> Option<T> {
+    if s.items.is_empty() { return .None }
+    s.items.get_cloned(s.items.len() - 1)
+}
+
+pub fn Stack.len<T>(s: Stack<T>) -> u64 { s.items.len() }
+pub fn Stack.is_empty<T>(s: Stack<T>) -> bool { s.items.is_empty() }
+pub fn Stack.clear<T>(mut s: Stack<T>) { s.items.clear() }
+
+// ---------------------------------------------------------------- Queue
+
+/// First-in, first-out queue: a `Vec` plus a head index, so dequeue is
+/// O(1) amortized (the consumed prefix is dropped in batches).
+/// Elements are cloned out, hence `T: std.Clone` on reads.
+pub struct Queue<T> {
+    priv items: Vec<T>
+    priv head: u64
+}
+
+pub fn Queue.new<T>() -> Queue<T> {
+    let items: Vec<T> = []
+    Queue { items, head: 0 }
+}
+
+pub fn Queue.enqueue<T>(mut q: Queue<T>, move x: T) {
+    q.items.push(move x)
+}
+
+/// Remove and return the front element, or `.None` when empty.
+pub fn Queue.dequeue<T: std.Clone>(mut q: Queue<T>) -> Option<T> {
+    if q.head >= q.items.len() { return .None }
+    let v = q.items.get_cloned(q.head) ?? return .None
+    q.head += 1
+    if q.head == q.items.len() {
+        q.items.clear()
+        q.head = 0
+    } else if q.head >= 64 && q.head * 2 >= q.items.len() {
+        // Drop the consumed prefix so a long-lived queue does not
+        // keep every element it has ever held.
+        let fresh: Vec<T> = []
+        let i: u64 = q.head
+        while i < q.items.len() {
+            fresh.push(q.items[i].clone())
+            i += 1
+        }
+        q.items = fresh
+        q.head = 0
+    }
+    .Some(v)
+}
+
+/// Clone of the front element without removing it, or `.None` when empty.
+pub fn Queue.peek<T: std.Clone>(q: Queue<T>) -> Option<T> {
+    if q.head >= q.items.len() { return .None }
+    q.items.get_cloned(q.head)
+}
+
+pub fn Queue.len<T>(q: Queue<T>) -> u64 { q.items.len() - q.head }
+pub fn Queue.is_empty<T>(q: Queue<T>) -> bool { q.head >= q.items.len() }
+
+pub fn Queue.clear<T>(mut q: Queue<T>) {
+    q.items.clear()
+    q.head = 0
+}
+
+// -------------------------------------------------------- PriorityQueue
+
+/// Min-first priority queue (binary heap): `pop` always returns the
+/// smallest element by `std.Ord`. std's `std.BinaryHeap` covers the
+/// max-first direction; this is the min-first counterpart for
+/// schedulers, Dijkstra-style frontiers, and "next deadline" lists.
+/// For (priority, payload) pairs, wrap them in a `Clone` struct with an
+/// `Ord` impl, or store the priority alone as done in the example.
+pub struct PriorityQueue<T> {
+    priv items: Vec<T>
+}
+
+pub fn PriorityQueue.new<T>() -> PriorityQueue<T> {
+    let items: Vec<T> = []
+    PriorityQueue { items }
+}
+
+priv fn pq_swap<T: std.Clone>(mut pq: PriorityQueue<T>, a: u64, b: u64) {
+    let tmp = pq.items[a].clone()
+    pq.items[a] = pq.items[b].clone()
+    pq.items[b] = tmp
+}
+
+pub fn PriorityQueue.push<T: std.Ord + std.Clone>(mut pq: PriorityQueue<T>, move x: T) {
+    pq.items.push(move x)
+    let i: u64 = pq.items.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if pq.items[i].cmp(pq.items[parent]) == .Less {
+            pq_swap(mut pq, i, parent)
+            i = parent
+        } else {
+            return
+        }
+    }
+}
+
+/// Remove and return the smallest element, or `.None` when empty.
+pub fn PriorityQueue.pop<T: std.Ord + std.Clone>(mut pq: PriorityQueue<T>) -> Option<T> {
+    if pq.items.is_empty() { return .None }
+    let top = pq.items[0].clone()
+    let last = try { pq.items.pop()? } catch { std.NotFound {} => return .None }
+    if !pq.items.is_empty() {
+        pq.items[0] = last
+        let i: u64 = 0
+        while true {
+            let left = i * 2 + 1
+            let right = left + 1
+            let smallest: u64 = i
+            if left < pq.items.len() && pq.items[left].cmp(pq.items[smallest]) == .Less {
+                smallest = left
+            }
+            if right < pq.items.len() && pq.items[right].cmp(pq.items[smallest]) == .Less {
+                smallest = right
+            }
+            if smallest == i { return .Some(top) }
+            pq_swap(mut pq, i, smallest)
+            i = smallest
+        }
+    }
+    .Some(top)
+}
+
+/// Clone of the smallest element without removing it, or `.None`.
+pub fn PriorityQueue.peek<T: std.Clone>(pq: PriorityQueue<T>) -> Option<T> {
+    if pq.items.is_empty() { return .None }
+    pq.items.get_cloned(0)
+}
+
+pub fn PriorityQueue.len<T>(pq: PriorityQueue<T>) -> u64 { pq.items.len() }
+pub fn PriorityQueue.is_empty<T>(pq: PriorityQueue<T>) -> bool { pq.items.is_empty() }
+pub fn PriorityQueue.clear<T>(mut pq: PriorityQueue<T>) { pq.items.clear() }
+
+// ----------------------------------------------------------- RingBuffer
+
+/// Fixed-capacity ring buffer: pushing into a full buffer overwrites
+/// the oldest element. Suited to recent-history windows, log tails,
+/// and sensor samples. Capacity 0 stores nothing (push is a no-op).
+/// Elements are cloned out on reads, hence `T: std.Clone` there.
+pub struct RingBuffer<T> {
+    priv items: Vec<T>
+    priv head: u64
+    priv count: u64
+    priv cap: u64
+}
+
+pub fn RingBuffer.new<T>(capacity: u64) -> RingBuffer<T> {
+    let items: Vec<T> = []
+    RingBuffer { items, head: 0, count: 0, cap: capacity }
+}
+
+pub fn RingBuffer.push<T>(mut rb: RingBuffer<T>, move x: T) {
+    if rb.cap == 0 { return }
+    if rb.count < rb.cap {
+        let at = (rb.head + rb.count) % rb.cap
+        if at == rb.items.len() {
+            rb.items.push(move x)
+        } else {
+            rb.items[at] = move x
+        }
+        rb.count += 1
+    } else {
+        rb.items[rb.head] = move x
+        rb.head = (rb.head + 1) % rb.cap
+    }
+}
+
+/// Remove and return the oldest element, or `.None` when empty.
+pub fn RingBuffer.pop_front<T: std.Clone>(mut rb: RingBuffer<T>) -> Option<T> {
+    if rb.count == 0 { return .None }
+    let v = rb.items.get_cloned(rb.head) ?? return .None
+    rb.head = (rb.head + 1) % rb.cap
+    rb.count -= 1
+    if rb.count == 0 { rb.head = 0 }
+    .Some(v)
+}
+
+/// Element at logical index `i` (0 = oldest), or `.None` out of range.
+pub fn RingBuffer.get<T: std.Clone>(rb: RingBuffer<T>, i: u64) -> Option<T> {
+    if i >= rb.count { return .None }
+    rb.items.get_cloned((rb.head + i) % rb.cap)
+}
+
+/// Clone of the oldest element, or `.None` when empty.
+pub fn RingBuffer.front<T: std.Clone>(rb: RingBuffer<T>) -> Option<T> {
+    rb.get(0)
+}
+
+/// Clone of the newest element, or `.None` when empty.
+pub fn RingBuffer.back<T: std.Clone>(rb: RingBuffer<T>) -> Option<T> {
+    if rb.count == 0 { return .None }
+    rb.get(rb.count - 1)
+}
+
+pub fn RingBuffer.len<T>(rb: RingBuffer<T>) -> u64 { rb.count }
+pub fn RingBuffer.capacity<T>(rb: RingBuffer<T>) -> u64 { rb.cap }
+pub fn RingBuffer.is_empty<T>(rb: RingBuffer<T>) -> bool { rb.count == 0 }
+pub fn RingBuffer.is_full<T>(rb: RingBuffer<T>) -> bool { rb.cap > 0 && rb.count == rb.cap }
+
+pub fn RingBuffer.clear<T>(mut rb: RingBuffer<T>) {
+    rb.items.clear()
+    rb.head = 0
+    rb.count = 0
+}
+
+// ------------------------------------------------------------ UnionFind
+
+/// Disjoint-set union over node ids `0 .. n-1` (passed as `i64`),
+/// with path compression and union by size. Out-of-range ids are
+/// inert: `find` returns the id itself, `union` returns `false`,
+/// and `connected` is `false` unless both ids are valid and joined.
+pub struct UnionFind {
+    priv parent: Vec<u64>
+    priv size: Vec<u64>
+    priv components: u64
+}
+
+pub fn UnionFind.new(n: u64) -> UnionFind {
+    let parent: Vec<u64> = []
+    let size: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        parent.push(i)
+        size.push(1)
+        i += 1
+    }
+    UnionFind { parent, size, components: n }
+}
+
+priv fn uf_valid(uf: UnionFind, x: i64) -> bool {
+    x >= 0 && x.to_u64() < uf.parent.len()
+}
+
+/// Root of `x`'s set (path-compressing), or `x` itself if out of range.
+pub fn UnionFind.find(mut uf: UnionFind, x: i64) -> i64 {
+    if !uf_valid(uf, x) { return x }
+    let root: u64 = x.to_u64()
+    while uf.parent[root] != root {
+        root = uf.parent[root]
+    }
+    let cur: u64 = x.to_u64()
+    while uf.parent[cur] != root {
+        let next = uf.parent[cur]
+        uf.parent[cur] = root
+        cur = next
+    }
+    root.to_i64()
+}
+
+/// Join the sets containing `a` and `b`. Returns `true` if they were
+/// separate (and are now joined), `false` if already joined/invalid.
+pub fn UnionFind.union(mut uf: UnionFind, a: i64, b: i64) -> bool {
+    if !uf_valid(uf, a) || !uf_valid(uf, b) { return false }
+    let ra = uf.find(a).to_u64()
+    let rb = uf.find(b).to_u64()
+    if ra == rb { return false }
+    let big: u64 = if uf.size[ra] >= uf.size[rb] { ra } else { rb }
+    let small: u64 = if big == ra { rb } else { ra }
+    uf.parent[small] = big
+    uf.size[big] = uf.size[big] + uf.size[small]
+    uf.components -= 1
+    true
+}
+
+pub fn UnionFind.connected(mut uf: UnionFind, a: i64, b: i64) -> bool {
+    if !uf_valid(uf, a) || !uf_valid(uf, b) { return false }
+    uf.find(a) == uf.find(b)
+}
+
+/// Number of nodes.
+pub fn UnionFind.len(uf: UnionFind) -> u64 { uf.parent.len() }
+
+/// Number of disjoint sets remaining.
+pub fn UnionFind.component_count(uf: UnionFind) -> u64 { uf.components }
+
+// ----------------------------------------------------------------- tests
+
+test "stack lifo and empty" {
+    let s = Stack.new<i64>()
+    assert s.is_empty() && s.len() == 0
+    assert s.pop() == .None
+    assert s.peek() == .None
+    s.push(1)
+    s.push(2)
+    s.push(3)
+    assert s.len() == 3 && !s.is_empty()
+    assert s.peek() == .Some(3)
+    assert s.len() == 3
+    assert s.pop() == .Some(3)
+    assert s.pop() == .Some(2)
+    s.push(9)
+    assert s.pop() == .Some(9)
+    assert s.pop() == .Some(1)
+    assert s.pop() == .None
+    s.push(5)
+    s.clear()
+    assert s.is_empty() && s.pop() == .None
+}
+
+test "stack of str" {
+    let s = Stack.new<str>()
+    s.push("a")
+    s.push("b")
+    assert s.peek() == .Some("b")
+    assert s.pop() == .Some("b")
+    assert s.pop() == .Some("a")
+    assert s.pop() == .None
+}
+
+test "queue fifo and empty" {
+    let q = Queue.new<i64>()
+    assert q.is_empty() && q.len() == 0
+    assert q.dequeue() == .None
+    assert q.peek() == .None
+    q.enqueue(10)
+    q.enqueue(20)
+    q.enqueue(30)
+    assert q.len() == 3
+    assert q.peek() == .Some(10)
+    assert q.dequeue() == .Some(10)
+    q.enqueue(40)
+    assert q.dequeue() == .Some(20)
+    assert q.dequeue() == .Some(30)
+    assert q.dequeue() == .Some(40)
+    assert q.dequeue() == .None
+    assert q.is_empty()
+}
+
+test "queue long run compacts" {
+    let q = Queue.new<i64>()
+    let i: i64 = 0
+    while i < 500 {
+        q.enqueue(i)
+        i += 1
+    }
+    assert q.len() == 500
+    let expect: i64 = 0
+    while expect < 500 {
+        assert q.dequeue() == .Some(expect)
+        expect += 1
+    }
+    assert q.is_empty() && q.dequeue() == .None
+    q.enqueue(7)
+    q.clear()
+    assert q.is_empty() && q.peek() == .None
+}
+
+test "priority queue min first" {
+    let pq = PriorityQueue.new<i64>()
+    assert pq.is_empty() && pq.len() == 0
+    assert pq.pop() == .None
+    assert pq.peek() == .None
+    pq.push(5)
+    pq.push(1)
+    pq.push(4)
+    pq.push(1)
+    pq.push(3)
+    assert pq.len() == 5
+    assert pq.peek() == .Some(1)
+    assert pq.pop() == .Some(1)
+    assert pq.pop() == .Some(1)
+    pq.push(0)
+    assert pq.pop() == .Some(0)
+    assert pq.pop() == .Some(3)
+    assert pq.pop() == .Some(4)
+    assert pq.pop() == .Some(5)
+    assert pq.pop() == .None
+    assert pq.is_empty()
+}
+
+test "priority queue sorted drain" {
+    let pq = PriorityQueue.new<i64>()
+    let i: i64 = 100
+    while i >= 1 {
+        pq.push(i)
+        i -= 1
+    }
+    let expect: i64 = 1
+    while expect <= 100 {
+        assert pq.pop() == .Some(expect)
+        expect += 1
+    }
+    pq.push(2)
+    pq.clear()
+    assert pq.is_empty() && pq.pop() == .None
+}
+
+test "ring buffer overwrites oldest" {
+    let rb = RingBuffer.new<i64>(3)
+    assert rb.is_empty() && rb.len() == 0 && rb.capacity() == 3
+    assert rb.front() == .None && rb.back() == .None
+    assert rb.pop_front() == .None
+    assert rb.get(0) == .None
+    rb.push(1)
+    rb.push(2)
+    rb.push(3)
+    assert rb.is_full() && rb.len() == 3
+    assert rb.front() == .Some(1) && rb.back() == .Some(3)
+    rb.push(4)
+    rb.push(5)
+    assert rb.len() == 3
+    assert rb.get(0) == .Some(3)
+    assert rb.get(1) == .Some(4)
+    assert rb.get(2) == .Some(5)
+    assert rb.get(3) == .None
+    assert rb.pop_front() == .Some(3)
+    assert rb.front() == .Some(4)
+    rb.push(6)
+    assert rb.back() == .Some(6) && rb.len() == 3
+    assert rb.pop_front() == .Some(4)
+    assert rb.pop_front() == .Some(5)
+    assert rb.pop_front() == .Some(6)
+    assert rb.pop_front() == .None
+    assert rb.is_empty()
+}
+
+test "ring buffer zero capacity and clear" {
+    let rb = RingBuffer.new<i64>(0)
+    rb.push(1)
+    assert rb.is_empty() && rb.len() == 0 && !rb.is_full()
+    assert rb.front() == .None && rb.pop_front() == .None
+    let rb2 = RingBuffer.new<str>(2)
+    rb2.push("x")
+    rb2.push("y")
+    rb2.push("z")
+    assert rb2.front() == .Some("y") && rb2.back() == .Some("z")
+    rb2.clear()
+    assert rb2.is_empty() && rb2.front() == .None
+    rb2.push("w")
+    assert rb2.front() == .Some("w")
+}
+
+test "union find" {
+    let uf = UnionFind.new(6)
+    assert uf.len() == 6
+    assert uf.component_count() == 6
+    assert !uf.connected(0, 1)
+    assert uf.union(0, 1)
+    assert uf.connected(0, 1)
+    assert !uf.union(0, 1)
+    assert uf.component_count() == 5
+    assert uf.union(2, 3)
+    assert uf.union(1, 2)
+    assert uf.connected(0, 3)
+    assert uf.connected(3, 0)
+    assert !uf.connected(0, 4)
+    assert uf.component_count() == 3
+    assert uf.find(0) == uf.find(3)
+    assert uf.union(4, 5)
+    assert uf.union(0, 4)
+    assert uf.component_count() == 1
+    assert uf.connected(5, 2)
+}
+
+test "union find invalid ids" {
+    let uf = UnionFind.new(2)
+    assert uf.find(9) == 9
+    assert uf.find(-1) == -1
+    assert !uf.union(0, 9)
+    assert !uf.union(-1, 1)
+    assert !uf.connected(0, 9)
+    assert uf.component_count() == 2
+    let empty = UnionFind.new(0)
+    assert empty.len() == 0 && empty.component_count() == 0
+    assert !empty.union(0, 0)
+}
