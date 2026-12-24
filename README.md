@@ -1,5 +1,7 @@
 # blood-kit
 
+English | [简体中文](README.zh-CN.md)
+
 General-purpose standard-library-plus for Blood: math, string, collections, JSON, time, random, log, crypto, schema validation, testing, eval and tracing — one package, exported by module.
 
 The core package. If an AI agent writing Blood needs a common function, it is probably in here.
