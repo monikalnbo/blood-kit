@@ -14,7 +14,7 @@ state, and inline tests as the specification (`blood test` verifies
 every module). One big package on purpose — an agent does not care how
 large a package is, only whether the function it needs works.
 
-Tested on Blood 0.0.21 (pre-alpha). Zero dependencies beyond `std`.
+Tested on Blood 0.0.21 and 0.0.22 (CI matrix) (pre-alpha). Zero dependencies beyond `std`.
 
 ## Install
 
@@ -82,7 +82,7 @@ payment details in PRs or issues.
 
 ## Limitations & compatibility
 
-- Blood is pre-alpha (0.0.21): no back-compat before 1.0, APIs may need
+- Blood is pre-alpha (tested 0.0.21 / 0.0.22): no back-compat before 1.0, APIs may need
   adjustment per Blood release. Only core language + `std` services are
   used, to stay portable.
 - Blood ships official packages (`pkg/math`, `pkg/http`, `pkg/ui`, …)
