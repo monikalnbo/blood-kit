@@ -75,9 +75,10 @@ As an early launch incentive for early contributors: anyone who submits
 more than three PRs across the five Blood ecosystem packages
 (blood-kit, blood-graphics, blood-net, blood-agent, blood-pip) will
 receive a **0.5 USD** reward. Only PRs that pass CI and are merged
-count; trivial or spam PRs do not. To claim the reward, contact the
-maintainer to arrange payout — please do not post payment details in
-PRs or issues.
+count; trivial or spam PRs do not. The reward is paid personally by
+the maintainer, lnbo — once you qualify, contact the maintainer to
+claim it and confirm the payout channel privately. Please do not post
+payment details in PRs or issues.
 
 ## Limitations & compatibility
 
