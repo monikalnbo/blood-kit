@@ -14,7 +14,7 @@ state, and inline tests as the specification (`blood test` verifies
 every module). One big package on purpose — an agent does not care how
 large a package is, only whether the function it needs works.
 
-**Minimum Blood version: 0.0.21.** Tested on Blood 0.0.21 and 0.0.22 (CI matrix: latest + previous) (pre-alpha). Zero dependencies beyond `std`.
+**Minimum Blood version: 0.0.21.** Tested on Blood 0.0.21, 0.0.22 and 0.0.23 (CI matrix: latest + previous) (pre-alpha). Zero dependencies beyond `std`.
 
 ## Blood version compatibility
 
@@ -25,13 +25,14 @@ Pick the package build that matches your Blood toolchain:
 |---|---|---|
 | 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.21) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
 | 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.22) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
+| 0.0.23 | [v0.1.0-blood0.0.23](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.23) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
 
 ## Quick verification & boundary contract
 
 | Item | Value |
 |---|---|
 | **Entry point** | [`json.blood`](https://github.com/monikalnbo/blood-kit/blob/main/json.blood) (plus [`collections.blood`](https://github.com/monikalnbo/blood-kit/blob/main/collections.blood), [`crypto.blood`](https://github.com/monikalnbo/blood-kit/blob/main/crypto.blood), [`schema.blood`](https://github.com/monikalnbo/blood-kit/blob/main/schema.blood), [`eval.blood`](https://github.com/monikalnbo/blood-kit/blob/main/eval.blood), [`time.blood`](https://github.com/monikalnbo/blood-kit/blob/main/time.blood), [`trace.blood`](https://github.com/monikalnbo/blood-kit/blob/main/trace.blood)) |
-| **Verified compiler** | Blood `0.0.21`, `0.0.22` (`0.0.23` + `latest` canary configured in CI) |
+| **Verified compiler** | Blood `0.0.21`, `0.0.22`, `0.0.23` (+ `latest` canary in CI) |
 | **One-command check** | `blood check && blood test` |
 | **Negative fixtures** | Inline tests covering invalid JSON / `MAX_DEPTH` (`json.blood`), invalid union-find IDs (`collections.blood`), malformed timestamps (`time.blood`), and missing/failed eval cases (`eval.blood`) |
 
@@ -104,7 +105,7 @@ do not post payment details in PRs or issues.
 
 ## Limitations & compatibility
 
-- Blood is pre-alpha (tested 0.0.21 / 0.0.22): no back-compat before 1.0, APIs may need
+- Blood is pre-alpha (tested 0.0.21 / 0.0.22 / 0.0.23): no back-compat before 1.0, APIs may need
   adjustment per Blood release. Only core language + `std` services are
   used, to stay portable.
 - Blood ships official packages (`pkg/math`, `pkg/http`, `pkg/ui`, …)
