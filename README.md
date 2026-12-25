@@ -26,6 +26,17 @@ Pick the package build that matches your Blood toolchain:
 | 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.21) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
 | 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.22) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
 
+## Quick verification & boundary contract
+
+| Item | Value |
+|---|---|
+| **Entry point** | [`json.blood`](https://github.com/monikalnbo/blood-kit/blob/main/json.blood) (plus [`collections.blood`](https://github.com/monikalnbo/blood-kit/blob/main/collections.blood), [`crypto.blood`](https://github.com/monikalnbo/blood-kit/blob/main/crypto.blood), [`schema.blood`](https://github.com/monikalnbo/blood-kit/blob/main/schema.blood), [`eval.blood`](https://github.com/monikalnbo/blood-kit/blob/main/eval.blood), [`time.blood`](https://github.com/monikalnbo/blood-kit/blob/main/time.blood), [`trace.blood`](https://github.com/monikalnbo/blood-kit/blob/main/trace.blood)) |
+| **Verified compiler** | Blood `0.0.21`, `0.0.22` (`0.0.23` + `latest` canary configured in CI) |
+| **One-command check** | `blood check && blood test` |
+| **Negative fixtures** | Inline tests covering invalid JSON / `MAX_DEPTH` (`json.blood`), invalid union-find IDs (`collections.blood`), malformed timestamps (`time.blood`), and missing/failed eval cases (`eval.blood`) |
+
+**Blood vs. Host boundary:** `blood-kit` is pure and deterministic — it checks parsing, bounds, validation, and data structures in Blood. The host must supply clock/entropy/storage capabilities and must **not** rely on `blood_kit.crypto` for production security (unaudited, non-constant-time).
+
 
 ## Install
 

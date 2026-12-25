@@ -20,6 +20,17 @@ Blood 是一门 AI agent 写代码用的语言，绝大部分 Blood 代码由 AI
 | 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.21) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-kit/actions)） |
 | 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.22) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-kit/actions)） |
 
+## 快速验证与宿主边界
+
+| 项目 | 说明 |
+|---|---|
+| **核心入口（Entry point）** | [`json.blood`](https://github.com/monikalnbo/blood-kit/blob/main/json.blood)（其余模块：[`collections.blood`](https://github.com/monikalnbo/blood-kit/blob/main/collections.blood)、[`crypto.blood`](https://github.com/monikalnbo/blood-kit/blob/main/crypto.blood)、[`schema.blood`](https://github.com/monikalnbo/blood-kit/blob/main/schema.blood)、[`eval.blood`](https://github.com/monikalnbo/blood-kit/blob/main/eval.blood)、[`time.blood`](https://github.com/monikalnbo/blood-kit/blob/main/time.blood)、[`trace.blood`](https://github.com/monikalnbo/blood-kit/blob/main/trace.blood)） |
+| **已测编译器版本** | Blood `0.0.21`、`0.0.22`（CI 已接入 `0.0.23` 与每日 `latest` canary） |
+| **一条命令验证** | `blood check && blood test` |
+| **负例测试（Negative fixtures）** | 内置测试覆盖非法 JSON / `MAX_DEPTH` 嵌套超限（`json.blood`）、无效并查集 ID（`collections.blood`）、畸形时间戳（`time.blood`）、缺失/失败评估用例（`eval.blood`） |
+
+**Blood 与宿主边界：** `blood-kit` 为纯确定性库，负责解析、边界检查、校验与数据结构；宿主环境需自行提供时钟/随机熵/持久化能力，且**不要**将 `blood_kit.crypto` 用于生产安全场景（未经审计、非常量时间实现）。
+
 
 ## 安装
 
