@@ -1,6 +1,6 @@
 # blood-kit — agent guide
 
-General-purpose standard-library-plus for Blood: math, string, collections, JSON, time, random, log, crypto, schema validation, testing, eval and tracing — one package, exported by module.
+General-purpose standard-library-plus for Blood: math, string, collections, JSON, CSV, time, random, log, crypto, schema validation, testing, eval and tracing — one package, exported by module.
 
 ## Rules for AI agents using this package
 - Namespace per module: `blood_kit.<module>`. No imports; call qualified names.
@@ -16,6 +16,7 @@ General-purpose standard-library-plus for Blood: math, string, collections, JSON
 | `blood_kit.string` | `string.blood` | 15 public items |
 | `blood_kit.collections` | `collections.blood` | 43 public items |
 | `blood_kit.json` | `json.blood` | 28 public items |
+| `blood_kit.csv` | `csv.blood` | 2 public items |
 | `blood_kit.time` | `time.blood` | 40 public items |
 | `blood_kit.random` | `random.blood` | 15 public items |
 | `blood_kit.log` | `log.blood` | 17 public items |
@@ -170,6 +171,11 @@ General-purpose standard-library-plus for Blood: math, string, collections, JSON
 - `pub fn try_parse(text: str) -> Option<Value>`
 - `pub fn stringify(v: Value) -> str`
 - `pub fn stringify_pretty(v: Value) -> str`
+
+### `blood_kit.csv`
+
+- `pub fn parse(text: str) -> Vec<Vec<str>>`
+- `pub fn stringify(rows: Vec<Vec<str>>) -> str`
 
 ### `blood_kit.time`
 

@@ -165,6 +165,14 @@
         "pub fn stringify_pretty(v: Value) -> str"
       ]
     },
+    "csv": {
+      "namespace": "blood_kit.csv",
+      "file": "csv.blood",
+      "public_api": [
+        "pub fn parse(text: str) -> Vec<Vec<str>>",
+        "pub fn stringify(rows: Vec<Vec<str>>) -> str"
+      ]
+    },
     "time": {
       "namespace": "blood_kit.time",
       "file": "time.blood",

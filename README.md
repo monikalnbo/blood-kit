@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-General-purpose standard-library-plus for Blood: math, string, collections, JSON, time, random, log, crypto, schema validation, testing, eval and tracing — one package, exported by module.
+General-purpose standard-library-plus for Blood: math, string, collections, JSON, CSV, time, random, log, crypto, schema validation, testing, eval and tracing — one package, exported by module.
 
 The core package. If an AI agent writing Blood needs a common function, it is probably in here.
 
@@ -56,6 +56,7 @@ blood-pip install blood_kit --target my-app
 | `blood_kit.string` | `string.blood` | 15 public items |
 | `blood_kit.collections` | `collections.blood` | 43 public items |
 | `blood_kit.json` | `json.blood` | 28 public items |
+| `blood_kit.csv` | `csv.blood` | 2 public items |
 | `blood_kit.time` | `time.blood` | 40 public items |
 | `blood_kit.random` | `random.blood` | 15 public items |
 | `blood_kit.log` | `log.blood` | 17 public items |

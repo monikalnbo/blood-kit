@@ -1,0 +1,239 @@
+/// blood_kit.csv — dependency-free CSV parse + stringify for Blood
+/// (pre-alpha, minimum 0.0.21): `parse(text) -> rows` and
+/// `stringify(rows) -> text`, where rows is `Vec<Vec<str>>`.
+///
+/// Semantics (RFC 4180 flavoured, lenient on input):
+/// - Fields are separated by commas; rows by LF, CRLF or a lone CR.
+/// - A field starting with `"` is quoted: it may contain commas,
+///   newlines and `""` for one literal quote. A quote anywhere else
+///   is literal text, and an unterminated quoted field simply runs
+///   to the end of input — `parse` never fails.
+/// - An empty line is a zero-column row (`[]`), while a line holding
+///   only `""` is a one-column row with an empty field (`[""]`).
+///   The distinction is preserved in both directions.
+/// - Empty input parses to zero rows. A trailing row separator
+///   terminates the last row; it does not add an extra empty row.
+/// - `stringify` ends every row with `\n` (so `[]` -> `""`,
+///   `[[]]` -> `"\n"`, `[[""]]` -> `"\"\"\n"`) and quotes a field
+///   only when it contains a comma, quote or newline — plus the
+///   single-empty-field row above, which must be quoted to stay
+///   distinct from a zero-column row.
+/// - `parse(stringify(rows)) == rows` for every rows value,
+///   including zero-column rows and empty fields.
+/// Zero dependencies: only the standard library is used.
+namespace blood_kit.csv
+
+// ------------------------------------------------------------ primitives
+
+priv fn codepoints(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.chars() { out.push(c.to_u64()) }
+    out
+}
+
+priv fn push_codepoint(mut out: str, cp: u64) {
+    out.push(std.text.from_scalar(cp.to_u32()))
+}
+
+// ----------------------------------------------------------------- parse
+
+/// Parse CSV text into rows of fields. Never fails: malformed
+/// quoting is read leniently (see module docs). `parse("")` is
+/// zero rows, `parse("\n")` is one zero-column row, and
+/// `parse("\"\"")` is one row with one empty field.
+pub fn parse(text: str) -> Vec<Vec<str>> {
+    let cps = codepoints(text)
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let field = ""
+    let in_quotes = false
+    let field_started = false
+    let row_started = false
+    let i: u64 = 0
+    while i < cps.len() {
+        let cp = cps[i]
+        if in_quotes {
+            if cp == 34 {
+                if i + 1 < cps.len() && cps[i + 1] == 34 {
+                    push_codepoint(mut field, 34)
+                    i += 2
+                } else {
+                    in_quotes = false
+                    i += 1
+                }
+            } else {
+                push_codepoint(mut field, cp)
+                i += 1
+            }
+        } else if cp == 34 && !field_started {
+            in_quotes = true
+            field_started = true
+            row_started = true
+            i += 1
+        } else if cp == 44 {
+            row.push(field.clone())
+            field = ""
+            field_started = false
+            row_started = true
+            i += 1
+        } else if cp == 10 || cp == 13 {
+            if row_started {
+                row.push(field.clone())
+            }
+            rows.push(row.clone())
+            row = []
+            field = ""
+            field_started = false
+            row_started = false
+            if cp == 13 && i + 1 < cps.len() && cps[i + 1] == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            push_codepoint(mut field, cp)
+            field_started = true
+            row_started = true
+            i += 1
+        }
+    }
+    if row_started {
+        row.push(field.clone())
+        rows.push(row.clone())
+    }
+    rows
+}
+
+// ------------------------------------------------------------- stringify
+
+priv fn needs_quotes(field: str) -> bool {
+    for cp in codepoints(field) {
+        if cp == 44 || cp == 34 || cp == 10 || cp == 13 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn escape_field(field: str) -> str {
+    if !needs_quotes(field) {
+        return field.clone()
+    }
+    let out = "\""
+    for cp in codepoints(field) {
+        if cp == 34 {
+            out.push("\"\"")
+        } else {
+            push_codepoint(mut out, cp)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Stringify rows back to CSV text, one `\n`-terminated line per
+/// row. A zero-column row becomes an empty line; a row holding a
+/// single empty field becomes `""`, so the two never merge.
+pub fn stringify(rows: Vec<Vec<str>>) -> str {
+    let out = ""
+    for row in rows {
+        if row.len() == 1 && row[0].is_empty() {
+            out.push("\"\"")
+        } else {
+            let j: u64 = 0
+            while j < row.len() {
+                if j > 0 {
+                    out.push(",")
+                }
+                out.push(escape_field(row[j]))
+                j += 1
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// ----------------------------------------------------------------- tests
+
+test "parse basic rows and fields" {
+    assert parse("a,b,c") == [["a", "b", "c"]]
+    assert parse("a,b\nc,d\n") == [["a", "b"], ["c", "d"]]
+    assert parse("one") == [["one"]]
+    assert parse("") == []
+    assert parse("a,,c,") == [["a", "", "c", ""]]
+    assert parse(",") == [["", ""]]
+}
+
+test "parse quoted fields with commas and escaped quotes" {
+    assert parse("\"a,b\",c") == [["a,b", "c"]]
+    assert parse("\"say \"\"hi\"\"\",x") == [["say \"hi\"", "x"]]
+    assert parse("\"\"\"\"") == [["\""]]
+    assert parse("a\"b,c") == [["a\"b", "c"]]
+}
+
+test "empty line is zero columns, quoted empty is one empty field" {
+    let empty_row: Vec<str> = []
+    assert parse("\n") == [empty_row.clone()]
+    assert parse("\"\"") == [[""]]
+    assert parse("\"\"\n") == [[""]]
+    assert parse("a\n\nb") == [["a"], empty_row.clone(), ["b"]]
+    assert parse("\n\n") == [empty_row.clone(), empty_row.clone()]
+    assert stringify([empty_row.clone()]) == "\n"
+    assert stringify([[""]]) == "\"\"\n"
+    assert stringify([]) == ""
+}
+
+test "parse CRLF, lone CR and quoted newlines" {
+    assert parse("a,b\r\nc,d\r\n") == [["a", "b"], ["c", "d"]]
+    assert parse("a\rb") == [["a"], ["b"]]
+    assert parse("\"line1\nline2\",x") == [["line1\nline2", "x"]]
+    assert parse("\"a\r\nb\"") == [["a\r\nb"]]
+}
+
+test "parse is lenient about malformed quoting" {
+    assert parse("\"unterminated") == [["unterminated"]]
+    assert parse("\"a\"b,c") == [["ab", "c"]]
+    assert parse("a,b\n") == [["a", "b"]]
+}
+
+test "stringify quotes only when needed" {
+    assert stringify([["a", "b"], ["c", "d"]]) == "a,b\nc,d\n"
+    assert stringify([["a,b", "say \"hi\""]]) == "\"a,b\",\"say \"\"hi\"\"\"\n"
+    assert stringify([["", ""]]) == ",\n"
+    assert stringify([["a\nb"]]) == "\"a\nb\"\n"
+    assert stringify([["plain"]]) == "plain\n"
+}
+
+test "round trip preserves rows exactly" {
+    let empty_row: Vec<str> = []
+    let rows: Vec<Vec<str>> = [
+        ["name", "note"],
+        ["lnbo", "a,b"],
+        [""],
+        empty_row.clone(),
+        ["", ""],
+        ["quote \"x\"", "multi\nline"],
+        ["中文", "héllo"],
+    ]
+    assert parse(stringify(rows.clone())) == rows
+    assert stringify(parse("a,\"b,c\"\n\"\"\n\n")) == "a,\"b,c\"\n\"\"\n\n"
+}
+
+test "round trip over generated field combinations" {
+    // Every 1-3 column row over fields that stress quoting,
+    // including the empty field; values must survive unchanged.
+    let fields: Vec<str> = ["", "a", "a,b", "\"q\"", "x\ny", "中文"]
+    let rows: Vec<Vec<str>> = []
+    for a in fields {
+        rows.push([a.clone()])
+        for b in fields {
+            rows.push([a.clone(), b.clone()])
+            for c in fields {
+                rows.push([a.clone(), b.clone(), c.clone()])
+            }
+        }
+    }
+    assert rows.len() == 258
+    assert parse(stringify(rows.clone())) == rows
+}

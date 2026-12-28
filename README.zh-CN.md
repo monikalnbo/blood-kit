@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Blood 通用基础库：数学、字符串、数据结构、JSON、时间、随机、日志、加密校验、Schema 校验、测试、评测、追踪，一个包按模块导出。
+Blood 通用基础库：数学、字符串、数据结构、JSON、CSV、时间、随机、日志、加密校验、Schema 校验、测试、评测、追踪，一个包按模块导出。
 
 这是核心包。AI agent 写 Blood 代码时需要一个常用函数，大概率就在这里。
 
@@ -50,6 +50,7 @@ blood-pip install blood_kit --target my-app
 | `blood_kit.string` | `string.blood` | 15 个公开项 |
 | `blood_kit.collections` | `collections.blood` | 43 个公开项 |
 | `blood_kit.json` | `json.blood` | 28 个公开项 |
+| `blood_kit.csv` | `csv.blood` | 2 个公开项 |
 | `blood_kit.time` | `time.blood` | 40 个公开项 |
 | `blood_kit.random` | `random.blood` | 15 个公开项 |
 | `blood_kit.log` | `log.blood` | 17 个公开项 |
