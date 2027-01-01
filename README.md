@@ -14,7 +14,7 @@ state, and inline tests as the specification (`blood test` verifies
 every module). One big package on purpose — an agent does not care how
 large a package is, only whether the function it needs works.
 
-**Minimum Blood version: 0.0.21.** Tested on Blood 0.0.21, 0.0.22, 0.0.23, 0.0.24, 0.0.25 and 0.0.26 (CI matrix: latest + previous) (pre-alpha). Zero dependencies beyond `std`.
+**Minimum Blood version: 0.0.21.** Tested on Blood 0.0.21, 0.0.22, 0.0.23, 0.0.24, 0.0.25, 0.0.26, 0.0.27, 0.0.28 and 0.0.29 (CI matrix: latest + previous) (pre-alpha). Zero dependencies beyond `std`.
 
 ## Blood version compatibility
 
@@ -29,13 +29,16 @@ Pick the package build that matches your Blood toolchain:
 | 0.0.24 | [v0.1.0-blood0.0.24](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.24) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
 | 0.0.25 | [v0.1.0-blood0.0.25](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.25) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
 | 0.0.26 | [v0.1.0-blood0.0.26](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.26) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
+| 0.0.27 | [v0.1.0-blood0.0.27](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.27) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
+| 0.0.28 | [v0.1.0-blood0.0.28](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.28) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
+| 0.0.29 | [v0.1.0-blood0.0.29](https://github.com/monikalnbo/blood-kit/releases/tag/v0.1.0-blood0.0.29) | ✅ tested ([CI](https://github.com/monikalnbo/blood-kit/actions)) |
 
 ## Quick verification & boundary contract
 
 | Item | Value |
 |---|---|
 | **Entry point** | [`json.blood`](https://github.com/monikalnbo/blood-kit/blob/main/json.blood) (plus [`collections.blood`](https://github.com/monikalnbo/blood-kit/blob/main/collections.blood), [`crypto.blood`](https://github.com/monikalnbo/blood-kit/blob/main/crypto.blood), [`schema.blood`](https://github.com/monikalnbo/blood-kit/blob/main/schema.blood), [`eval.blood`](https://github.com/monikalnbo/blood-kit/blob/main/eval.blood), [`time.blood`](https://github.com/monikalnbo/blood-kit/blob/main/time.blood), [`trace.blood`](https://github.com/monikalnbo/blood-kit/blob/main/trace.blood)) |
-| **Verified compiler** | Blood `0.0.21`, `0.0.22`, `0.0.23`, `0.0.24`, `0.0.25`, `0.0.26` (+ `latest` canary in CI) |
+| **Verified compiler** | Blood `0.0.21`, `0.0.22`, `0.0.23`, `0.0.24`, `0.0.25`, `0.0.26`, `0.0.27`, `0.0.28`, `0.0.29` (+ `latest` canary in CI) |
 | **One-command check** | `blood check && blood test` |
 | **Negative fixtures** | Inline tests covering invalid JSON / `MAX_DEPTH` (`json.blood`), invalid union-find IDs (`collections.blood`), malformed timestamps (`time.blood`), and missing/failed eval cases (`eval.blood`) |
 
@@ -109,7 +112,7 @@ do not post payment details in PRs or issues.
 
 ## Limitations & compatibility
 
-- Blood is pre-alpha (tested 0.0.21 / 0.0.22 / 0.0.23 / 0.0.24 / 0.0.25 / 0.0.26): no back-compat before 1.0, APIs may need
+- Blood is pre-alpha (tested 0.0.21 / 0.0.22 / 0.0.23 / 0.0.24 / 0.0.25 / 0.0.26 / 0.0.27 / 0.0.28 / 0.0.29): no back-compat before 1.0, APIs may need
   adjustment per Blood release. Only core language + `std` services are
   used, to stay portable.
 - Blood ships official packages (`pkg/math`, `pkg/http`, `pkg/ui`, …)
